@@ -56,6 +56,10 @@ function loadWorker(filename, networkFetch) {
 
     const warnings = [];
     const logs = [];
+    const pageTimers = [];
+    const visibility = { hidden: false };
+    const windowEvents = new EventTarget();
+    const documentEvents = new EventTarget();
     const logger = { log(message) { logs.push(message); }, warn(message) { warnings.push(message); } };
     const page = {
         AbortController,
@@ -63,10 +67,12 @@ function loadWorker(filename, networkFetch) {
         document: {
             location: { hostname: 'www.twitch.tv' },
             readyState: 'loading',
+            get hidden() { return visibility.hidden; },
+            addEventListener(...args) { documentEvents.addEventListener(...args); },
             querySelector() { return null; }
         },
-        setTimeout() {},
-        addEventListener() {},
+        setTimeout(callback) { pageTimers.push(callback); },
+        addEventListener(...args) { windowEvents.addEventListener(...args); },
         fetch: networkFetch,
         Blob: class {
             constructor(parts) { this.source = parts.join(''); }
@@ -82,6 +88,7 @@ function loadWorker(filename, networkFetch) {
             addEventListener(type, listener) {
                 if (type === 'message') this.messageHandlers.push(listener);
             }
+            postMessage() {}
         }
     };
     page.window = page;
@@ -111,7 +118,41 @@ function loadWorker(filename, networkFetch) {
     function emitWorkerMessage(data) {
         for (const listener of playbackWorker.messageHandlers) listener({ data });
     }
-    return { page, worker, warnings, logs, emitWorkerMessage };
+    return { page, worker, warnings, logs, emitWorkerMessage, pageTimers, visibility, windowEvents, documentEvents };
+}
+
+function loadBufferingMonitor(filename) {
+    const { page, pageTimers, visibility, logs, emitWorkerMessage, windowEvents, documentEvents } = loadWorker(filename, async () => { throw new Error('unexpected network request'); });
+    const state = { position: 341.479613, bufferedPosition: 361.344008, path: `${origin}/fixture.m3u8` };
+    const calls = [];
+    const player = {
+        core: { state },
+        paused: false,
+        isPaused() { return this.paused; },
+        getHTMLVideoElement() { return { ended: false }; },
+        getState() { return 'Playing'; },
+        getBufferDuration() { return state.bufferedPosition - state.position; },
+        pause() { calls.push('pause'); },
+        play() { calls.push('play'); }
+    };
+    const component = {
+        props: { mediaPlayerInstance: player, content: { type: 'live' } },
+        setPlayerActive() {},
+        setInitialPlaybackSettings() {},
+        setSrc() { calls.push('reload'); }
+    };
+    const root = { __reactContainerFixture: { stateNode: component } };
+    page.document.querySelector = selector => selector === '#root' ? root : null;
+    let now = 20000;
+    page.Date = class extends Date { static now() { return now; } };
+    function tick(count, advance = 0) {
+        for (let i = 0; i < count; i++) {
+            now += 600;
+            state.position += advance;
+            pageTimers.shift()();
+        }
+    }
+    return { page, state, player, calls, logs, visibility, tick, emitWorkerMessage, windowEvents, documentEvents, pageTimers };
 }
 
 async function runQualityFixture(filename, { live = live1080, players, reading, chosen, profile, reason = 'matched-quality' }) {
@@ -202,6 +243,130 @@ for (const filename of ['vaft-ublock-origin.js', 'vaft.user.js']) {
             assert.equal(video.currentTime, 178);
             assert.equal(video.paused, false);
             assert.equal(timers.length, 0);
+        });
+
+        await t.test('reloads once if small gap jumps continue after pause/play', () => {
+            const { calls, logs, tick } = loadBufferingMonitor(filename);
+            tick(5);
+            assert.deepEqual(calls, ['pause', 'play']);
+            tick(5, 0.1);
+            assert.deepEqual(calls, ['pause', 'play']);
+            tick(4, 0.1);
+            assert.deepEqual(calls, ['pause', 'play', 'reload', 'play']);
+            tick(30, 0.1);
+            assert.equal(calls.filter(action => action === 'reload').length, 1);
+            assert.ok(logs.some(line => line.includes('action=reload reason=stall-after-pause-play')));
+
+            tick(4, 0.6);
+            tick(17);
+            assert.equal(calls.filter(action => action === 'pause').length, 2);
+            assert.equal(calls.filter(action => action === 'reload').length, 2);
+        });
+
+        await t.test('keeps the light recovery when playback resumes or the buffer is low', () => {
+            const { calls, state, tick } = loadBufferingMonitor(filename);
+            tick(5);
+            tick(8, 0.6);
+            assert.deepEqual(calls, ['pause', 'play']);
+
+            state.bufferedPosition = state.position + 0.1;
+            tick(35);
+            assert.ok(calls.filter(action => action === 'pause').length > 1);
+            assert.ok(!calls.includes('reload'));
+        });
+
+        await t.test('defers the fallback on hidden or intentionally paused playback', () => {
+            const { page, player, calls, visibility, tick } = loadBufferingMonitor(filename);
+            Object.defineProperty(page.document, 'hidden', { get: () => false });
+            tick(5);
+            visibility.hidden = true;
+            tick(18);
+            assert.deepEqual(calls, ['pause', 'play']);
+
+            player.paused = true;
+            visibility.hidden = false;
+            tick(18);
+            assert.deepEqual(calls, ['pause', 'play']);
+
+            player.paused = false;
+            tick(6);
+            assert.deepEqual(calls, ['pause', 'play', 'reload', 'play']);
+        });
+
+        await t.test('refreshes the current player immediately and deduplicates ad-end notices', () => {
+            const { page, player, calls, emitWorkerMessage, tick } = loadBufferingMonitor(filename);
+            page.document.location = { pathname: '/fixture', href: 'https://www.twitch.tv/fixture' };
+            emitWorkerMessage({ key: 'ReloadPlayerAfterAd', value: 'other' });
+            assert.deepEqual(calls, []);
+            player.paused = true;
+            emitWorkerMessage({ key: 'ReloadPlayerAfterAd', value: 'fixture' });
+            assert.deepEqual(calls, []);
+            player.paused = false;
+            emitWorkerMessage({ key: 'ReloadPlayerAfterAd', value: 'fixture' });
+            emitWorkerMessage({ key: 'ReloadPlayerAfterAd', value: 'fixture' });
+            assert.deepEqual(calls, ['reload', 'play']);
+            tick(3, 0.6);
+            emitWorkerMessage({ key: 'ReloadPlayerAfterAd', value: 'fixture' });
+            assert.deepEqual(calls, ['reload', 'play', 'reload', 'play']);
+        });
+
+        await t.test('defers ad-end refresh and discards it if the tab changes channel or another ad starts', () => {
+            const { page, calls, visibility, emitWorkerMessage, windowEvents, documentEvents } = loadBufferingMonitor(filename);
+            page.document.getElementsByTagName = () => [];
+            page.navigator = { userAgent: 'Firefox' };
+            page.localStorage = { getItem() { return null; }, setItem() {} };
+            windowEvents.dispatchEvent(new Event('DOMContentLoaded'));
+            for (const change of ['new channel', 'new ad', 'same stream']) {
+                page.document.location = { pathname: '/fixture', href: 'https://www.twitch.tv/fixture' };
+                visibility.hidden = true;
+                emitWorkerMessage({ key: 'ReloadPlayerAfterAd', value: 'fixture' });
+                assert.deepEqual(calls, []);
+                if (change === 'new channel') {
+                    page.document.location = { pathname: '/other', href: 'https://www.twitch.tv/other' };
+                } else if (change === 'new ad') {
+                    emitWorkerMessage({ key: 'UpdateAdBlockBanner', hasAds: true, channelName: 'fixture' });
+                }
+                visibility.hidden = false;
+                documentEvents.dispatchEvent(new Event('visibilitychange'));
+                assert.deepEqual(calls, change === 'same stream' ? ['reload', 'play'] : []);
+            }
+        });
+
+        await t.test('waits briefly for a slow player to mount before issuing one ad-end refresh', () => {
+            const { page, calls, emitWorkerMessage, pageTimers } = loadBufferingMonitor(filename);
+            page.document.location = { pathname: '/fixture', href: 'https://www.twitch.tv/fixture' };
+            const findPlayer = page.document.querySelector;
+            page.document.querySelector = () => null;
+            emitWorkerMessage({ key: 'ReloadPlayerAfterAd', value: 'fixture' });
+            emitWorkerMessage({ key: 'ReloadPlayerAfterAd', value: 'fixture' });
+            assert.deepEqual(calls, []);
+            assert.equal(pageTimers.length, 2);
+
+            pageTimers.splice(1, 1)[0]();
+            page.document.querySelector = findPlayer;
+            pageTimers.splice(1, 1)[0]();
+            assert.deepEqual(calls, ['reload', 'play']);
+            assert.equal(pageTimers.length, 1);
+        });
+
+        await t.test('bounds delayed-player retries and cancels them when another ad starts', () => {
+            const { page, calls, logs, emitWorkerMessage, pageTimers } = loadBufferingMonitor(filename);
+            page.document.location = { pathname: '/fixture', href: 'https://www.twitch.tv/fixture' };
+            const findPlayer = page.document.querySelector;
+            page.document.querySelector = () => null;
+            emitWorkerMessage({ key: 'ReloadPlayerAfterAd', value: 'fixture' });
+            for (let attempt = 0; attempt < 3; attempt++) {
+                assert.equal(pageTimers.length, 2);
+                pageTimers.splice(1, 1)[0]();
+            }
+            assert.equal(pageTimers.length, 1);
+            assert.ok(logs.some(message => message.includes('player unavailable')));
+
+            emitWorkerMessage({ key: 'ReloadPlayerAfterAd', value: 'fixture' });
+            emitWorkerMessage({ key: 'UpdateAdBlockBanner', hasAds: true, channelName: 'fixture' });
+            page.document.querySelector = findPlayer;
+            pageTimers.splice(1, 1)[0]();
+            assert.deepEqual(calls, []);
         });
 
         await t.test('keeps timing unknown if the playlist lacks a clock or has a discontinuity', () => {
@@ -625,10 +790,11 @@ for (const filename of ['vaft-ublock-origin.js', 'vaft.user.js']) {
             assert.equal(newStream.LatestMediaRequest, null);
         });
 
-        for (const { name, modifiedMaster, forceReload, resume } of [
-            { name: 'smooth ad exit with a compatible stream', resume: 'direct' },
-            { name: 'ad exit after a codec-driven master replacement', modifiedMaster: true, resume: 'reload reason=modified-master' },
-            { name: 'ad exit with an explicit reload override', forceReload: true, resume: 'reload reason=configured-reload' }
+        for (const { name, modifiedMaster, directMode, loseBackup, resume } of [
+            { name: 'refreshes once when returning from a replacement playlist', resume: 'reload reason=ad-playback-changed' },
+            { name: 'refreshes even if the backup disappeared before the ad ended', loseBackup: true, resume: 'reload reason=ad-playback-changed' },
+            { name: 'can still use direct resume when configured', directMode: true, resume: 'direct' },
+            { name: 'refreshes after a codec-driven master replacement in direct mode', modifiedMaster: true, directMode: true, resume: 'reload reason=modified-master' }
         ]) {
             await t.test(name, { timeout: 1500 }, async () => {
                 const live = modifiedMaster ? { ...live1080, codec: 'hvc1.1.6.L90.B0' } : live1080;
@@ -637,17 +803,21 @@ for (const filename of ['vaft-ublock-origin.js', 'vaft.user.js']) {
                 const backupPlaylist = mediaWindow(850, 0, 'backup');
                 const resumedPlaylist = mediaWindow(1122, 4, 'live-after-ad');
                 let incomingPlaylist = adPlaylist;
+                let backupAvailable = true;
                 let time = 10000;
                 const actions = [];
                 const { worker, warnings, logs } = loadWorker(filename, async (url) => {
                     if (url === legacyMasterUrl) return new Response(master);
                     if (url === live.url) return new Response(incomingPlaylist);
                     assert.equal(url, backup.url);
-                    return new Response(backupPlaylist);
+                    return backupAvailable ? new Response(backupPlaylist) : new Response('', { status: 404 });
                 });
                 worker.Date = class extends Date { static now() { return time; } };
-                worker.postMessage = ({ key }) => actions.push(key);
-                if (forceReload) worker.ReloadPlayerAfterAd = true;
+                worker.postMessage = ({ key, value }) => {
+                    if (key === 'ReloadPlayerAfterAd') assert.equal(value, 'fixture');
+                    actions.push(key);
+                };
+                if (directMode) worker.ReloadPlayerAfterAd = false;
 
                 await worker.fetch(legacyMasterUrl);
                 const stream = worker.StreamInfos.fixture;
@@ -655,19 +825,33 @@ for (const filename of ['vaft-ublock-origin.js', 'vaft.user.js']) {
                 assert.equal(await (await worker.fetch(live.url)).text(), backupPlaylist);
                 assert.equal(stream.IsUsingModifiedM3U8, Boolean(modifiedMaster));
                 assert.deepEqual(actions.filter((key) => key !== 'UpdateAdBlockBanner'), modifiedMaster ? ['ReloadPlayer'] : []);
+                if (loseBackup) {
+                    backupAvailable = false;
+                    worker.BackupPlayerTypes = ['embed'];
+                    assert.equal(await (await worker.fetch(live.url)).text(), adPlaylist);
+                    assert.equal(stream.LastBackupWindow, null);
+                }
 
                 actions.length = 0;
+                if (!directMode && !loseBackup) {
+                    for (const unplayable of ['not a playlist', '#EXTM3U\n#EXT-X-TARGETDURATION:2\n', `${resumedPlaylist}#EXT-X-ENDLIST\n`]) {
+                        incomingPlaylist = unplayable;
+                        assert.equal(await (await worker.fetch(live.url)).text(), unplayable);
+                        assert.equal(stream.IsShowingAd, true);
+                    }
+                    assert.deepEqual(actions, []);
+                }
                 incomingPlaylist = resumedPlaylist;
                 time = 11000;
                 assert.equal(await (await worker.fetch(live.url)).text(), resumedPlaylist);
                 assert.equal(await (await worker.fetch(live.url)).text(), resumedPlaylist);
-                assert.deepEqual(actions.filter((key) => key !== 'UpdateAdBlockBanner'), modifiedMaster || forceReload ? ['ReloadPlayer'] : ['MeasureAdResume']);
-                assert.equal(stream.LastPlayerReload, modifiedMaster || forceReload ? 11000 : 10000);
+                assert.deepEqual(actions.filter((key) => key !== 'UpdateAdBlockBanner'), resume === 'direct' ? ['MeasureAdResume'] : ['ReloadPlayerAfterAd']);
+                assert.equal(stream.LastPlayerReload, 10000);
                 assert.equal(stream.IsShowingAd, false);
                 assert.equal(stream.IsUsingModifiedM3U8, false);
                 assert.equal(await (await worker.fetch(legacyMasterUrl)).text(), master);
                 assert.ok(logs.includes(`Finished blocking ads [VAFT] resume=${resume}`));
-                if (!modifiedMaster && !forceReload) {
+                if (!loseBackup) {
                     assert.ok(logs.includes('[VAFT] ad return timeline: backupSequence=850 liveSequence=1122 overlapMs=2000 edgeDeltaMs=4000'));
                 }
                 assert.deepEqual(warnings, []);

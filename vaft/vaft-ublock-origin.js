@@ -25,7 +25,7 @@ twitch-videoad.js text/javascript
 (function() {
     if ( /(^|\.)twitch\.tv$/.test(document.location.hostname) === false ) { return; }
     'use strict';
-    const vaftBuild = '37.0.5';
+    const vaftBuild = '37.0.7';
     const ourTwitchAdSolutionsVersion = 24;// Used to prevent conflicts with outdated versions of the scripts
     if (typeof window.twitchAdSolutionsVersion !== 'undefined' && window.twitchAdSolutionsVersion >= ourTwitchAdSolutionsVersion) {
         console.log("skipping vaft as there's another script active. ourVersion:" + ourTwitchAdSolutionsVersion + " activeVersion:" + window.twitchAdSolutionsVersion);
@@ -48,7 +48,7 @@ twitch-videoad.js text/javascript
         scope.ForceAccessTokenPlayerType = 'popout';
         scope.SkipPlayerReloadOnHevc = false;// If true this will skip player reload on streams which have 2k/4k quality (if you enable this and you use the 2k/4k quality setting you'll get error #4000 / #3000 / spinning wheel on chrome based browsers)
         scope.AlwaysReloadPlayerOnAd = false;// Always pause/play when entering/leaving ads
-        scope.ReloadPlayerAfterAd = false;// Force a player reload after ads even when the master playlist did not change
+        scope.ReloadPlayerAfterAd = true;// Reset the player after an ad break that changed playback
         scope.PlayerReloadMinimalRequestsTime = 1500;
         scope.HasTriggeredPlayerReload = false;
         scope.StreamInfos = [];
@@ -215,11 +215,16 @@ twitch-videoad.js text/javascript
                 twitchWorkers.push(this);
                 this.addEventListener('message', (e) => {
                     if (e.data.key == 'UpdateAdBlockBanner') {
+                        if (e.data.hasAds && pendingAdEndReload?.channelName === e.data.channelName) {
+                            pendingAdEndReload = null;
+                        }
                         updateAdblockBanner(e.data);
                     } else if (e.data.key == 'MeasureAdResume') {
                         measureAdResume();
                     } else if (e.data.key == 'ReloadPlayer') {
                         doTwitchPlayerTask(false, true);
+                    } else if (e.data.key == 'ReloadPlayerAfterAd') {
+                        reloadPlayerAfterAd(e.data.value);
                     }
                 });
                 const workerFetchControllers = new Map();
@@ -311,6 +316,10 @@ twitch-videoad.js text/javascript
             let latest = streamInfo.LatestMediaRequest;
             if (!latest || sequence > latest.sequence) {
                 const hasAds = original.includes(AdSignifier) || SimulatedAdsDepth > 0;
+                if (!hasAds && streamInfo.IsShowingAd && (!original.trimStart().startsWith('#EXTM3U') || !/^#EXT(?:INF|-X-PART):/m.test(original) || /^#EXT-X-ENDLIST\s*$/m.test(original))) {
+                    // An empty, invalid or ended playlist does not confirm a return to live playback.
+                    return original;
+                }
                 // Repeated ad polls for the same rendition share its running search and deadline.
                 if (hasAds && latest?.url === url && latest.searchController) {
                     latest.sequence = sequence;
@@ -389,6 +398,7 @@ twitch-videoad.js text/javascript
                                 BackupEncodingsM3U8Cache: [],
                                 ActiveBackupVariant: null,
                                 PreferredBackupProfile: null,
+                                AdPlaybackChanged: false,
                                 MediaRequestSequence: 0,
                                 LatestMediaRequest: null,
                                 LastBackupWindow: null,
@@ -615,6 +625,7 @@ twitch-videoad.js text/javascript
                 streamInfo.IsShowingAd = true;
                 postMessage({
                     key: 'UpdateAdBlockBanner',
+                    channelName: streamInfo.ChannelName,
                     isMidroll: streamInfo.IsMidroll,
                     hasAds: streamInfo.IsShowingAd,
                     isStrippingAdSegments: false
@@ -796,35 +807,37 @@ twitch-videoad.js text/javascript
             if (IsAdStrippingEnabled || stripHevc) {
                 textStr = stripAdSegments(textStr, stripHevc, streamInfo);
             }
+            streamInfo.AdPlaybackChanged ||= Boolean(selected || streamInfo.NumStrippedAdSegments || textStr !== request.original);
         } else if (streamInfo.IsShowingAd) {
             const reloadReason = streamInfo.IsUsingModifiedM3U8 ? 'modified-master'
-                : ReloadPlayerAfterAd ? 'configured-reload' : null;
+                : ReloadPlayerAfterAd && streamInfo.AdPlaybackChanged ? 'ad-playback-changed' : null;
             const backupWindow = streamInfo.LastBackupWindow;
             streamInfo.IsShowingAd = false;
             streamInfo.IsStrippingAdSegments = false;
             streamInfo.NumStrippedAdSegments = 0;
             streamInfo.ActiveBackupVariant = null;
             streamInfo.PreferredBackupProfile = null;
+            streamInfo.AdPlaybackChanged = false;
             streamInfo.LastBackupWindow = null;
             streamInfo.IsUsingModifiedM3U8 = false;
             const resume = reloadReason ? `reload reason=${reloadReason}` : 'direct';
             console.log(`Finished blocking ads [VAFT] resume=${resume}`);
-            if (reloadReason) {
-                streamInfo.LastPlayerReload = Date.now();
-                postMessage({
-                    key: 'ReloadPlayer'
-                });
-            } else if (backupWindow) {
+            if (backupWindow) {
                 const liveWindow = getAdResumeWindow(textStr);
                 const hasClock = backupWindow.startMs !== null && liveWindow.startMs !== null;
                 const overlapMs = hasClock ? Math.max(0, Math.round(Math.min(backupWindow.endMs, liveWindow.endMs) - Math.max(backupWindow.startMs, liveWindow.startMs))) : 'unknown';
                 const edgeDeltaMs = hasClock ? Math.round(liveWindow.endMs - backupWindow.endMs) : 'unknown';
                 console.log(`[VAFT] ad return timeline: backupSequence=${backupWindow.sequence ?? 'unknown'} liveSequence=${liveWindow.sequence ?? 'unknown'} overlapMs=${overlapMs} edgeDeltaMs=${edgeDeltaMs}`);
+            }
+            if (reloadReason) {
+                postMessage({ key: 'ReloadPlayerAfterAd', value: streamInfo.ChannelName });
+            } else if (backupWindow) {
                 postMessage({ key: 'MeasureAdResume' });
             }
         }
         postMessage({
             key: 'UpdateAdBlockBanner',
+            channelName: streamInfo.ChannelName,
             isMidroll: streamInfo.IsMidroll,
             hasAds: streamInfo.IsShowingAd,
             isStrippingAdSegments: streamInfo.IsStrippingAdSegments,
@@ -914,6 +927,67 @@ twitch-videoad.js text/javascript
         });
     }
     let playerForMonitoringBuffering = null;
+    const nativeHiddenGetter = document.__lookupGetter__('hidden');
+    let pendingAdEndReload = null;
+    let lastAdEndReload = null;
+    function isPageHidden() {
+        return nativeHiddenGetter ? nativeHiddenGetter.call(document) : document.hidden;
+    }
+    function reloadPlayerAfterAd(channelName) {
+        const location = document.location;
+        const pageChannel = location.pathname?.match(/^\/(?:popout\/|embed\/)?([a-z\d_]+)\/?$/i)?.[1];
+        if (pageChannel && pageChannel.toLowerCase() !== channelName.toLowerCase()) {
+            return;
+        }
+        const now = Date.now();
+        if (lastAdEndReload?.channelName === channelName && lastAdEndReload.href === location.href && now - lastAdEndReload.at < PlayerReloadMinimalRequestsTime) {
+            return;
+        }
+        if (pendingAdEndReload?.channelName === channelName && pendingAdEndReload.href === location.href) {
+            return;
+        }
+        const request = { channelName, href: location.href, retries: 0, retryScheduled: false };
+        pendingAdEndReload = request;
+        if (isPageHidden()) {
+            console.log('[VAFT] ad-end player reload deferred: hidden tab');
+        }
+        tryAdEndReload(request);
+    }
+    function tryAdEndReload(request) {
+        if (pendingAdEndReload !== request) {
+            return;
+        }
+        if (request.href !== document.location.href) {
+            pendingAdEndReload = null;
+            return;
+        }
+        if (isPageHidden() || request.retryScheduled) {
+            return;
+        }
+        const playerAndState = getPlayerAndState();
+        if (!playerAndState?.player || !playerAndState.state) {
+            if (request.retries === 3) {
+                pendingAdEndReload = null;
+                console.log('[VAFT] ad-end player reload skipped: player unavailable');
+                return;
+            }
+            request.retries++;
+            request.retryScheduled = true;
+            setTimeout(() => {
+                request.retryScheduled = false;
+                tryAdEndReload(request);
+            }, 400);
+            return;
+        }
+        pendingAdEndReload = null;
+        try {
+            if (doTwitchPlayerTask(false, true, playerAndState)) {
+                lastAdEndReload = { channelName: request.channelName, href: request.href, at: Date.now() };
+            }
+        } catch {
+            console.warn('[VAFT] ad-end player reload failed');
+        }
+    }
     const playerBufferState = {
         channelName: null,
         hasStreamStarted: false,
@@ -922,6 +996,8 @@ twitch-videoad.js text/javascript
         bufferDuration: 0,
         numSame: 0,
         lastFixTime: 0,
+        sampledAt: 0,
+        recovery: null,
         isLive: true
     };
     let isMeasuringAdResume = false;
@@ -975,7 +1051,7 @@ twitch-videoad.js text/javascript
                 const state = playerForMonitoringBuffering.state;
                 if (!player.core) {
                     playerForMonitoringBuffering = null;
-                } else if (state.props?.content?.type === 'live' && !player.isPaused() && !player.getHTMLVideoElement()?.ended && playerBufferState.lastFixTime <= Date.now() - PlayerBufferingMinRepeatDelay && !isActivelyStrippingAds) {
+                } else if (state.props?.content?.type === 'live' && !player.isPaused() && !player.getHTMLVideoElement()?.ended && !isActivelyStrippingAds) {
                     const m3u8Url = player.core?.state?.path;
                     if (m3u8Url) {
                       const fileName = new URL(m3u8Url).pathname.split('/').pop();
@@ -985,6 +1061,8 @@ twitch-videoad.js text/javascript
                               playerBufferState.channelName = channelName;
                               playerBufferState.hasStreamStarted = false;
                               playerBufferState.numSame = 0;
+                               playerBufferState.sampledAt = 0;
+                               playerBufferState.recovery = null;
                               //console.log('Channel changed to ' + channelName);
                           }
                       }
@@ -996,23 +1074,49 @@ twitch-videoad.js text/javascript
                     const bufferedPosition = player.core?.state?.bufferedPosition;
                     const bufferDuration = player.getBufferDuration();
                     if (position !== undefined && bufferedPosition !== undefined) {
+                        const now = Date.now();
+                        const elapsed = playerBufferState.sampledAt ? (now - playerBufferState.sampledAt) / 1000 : 0;
+                        const advance = position - playerBufferState.position;
+                        let recovery = playerBufferState.recovery;
+                        if (recovery) {
+                            // A few small gap jumps are not continuous playback.
+                            const advancing = elapsed > 0 && advance >= elapsed * 0.5 && advance <= elapsed * 2;
+                            recovery.steadySamples = advancing ? recovery.steadySamples + 1 : 0;
+                            if (recovery.steadySamples >= PlayerBufferingSameStateCount) {
+                                recovery = playerBufferState.recovery = null;
+                            }
+                        }
+                        const fallbackReload = !PlayerBufferingDoPlayerReload && recovery && bufferDuration >= 2;
+                        const gapJump = fallbackReload && elapsed > 0 && advance > 0 && advance <= elapsed * 0.25;
                         //console.log('position:' + position + ' bufferDuration:' + bufferDuration + ' bufferPosition:' + bufferedPosition + ' state: ' + player.core?.state?.state + ' started: ' + playerBufferState.hasStreamStarted);
                         // NOTE: This could be improved. It currently lets the player fully eat the full buffer before it triggers pause/play
                         if (playerBufferState.hasStreamStarted &&
                             (!PlayerBufferingPrerollCheckEnabled || position > PlayerBufferingPrerollCheckOffset) &&
-                            (playerBufferState.position == position || bufferDuration < PlayerBufferingDangerZone)  &&
+                            (advance === 0 || gapJump || bufferDuration < PlayerBufferingDangerZone) &&
                             playerBufferState.bufferedPosition == bufferedPosition &&
                             playerBufferState.bufferDuration >= bufferDuration &&
                             (position != 0 || bufferedPosition != 0 || bufferDuration != 0)
                         ) {
                             playerBufferState.numSame++;
-                            if (playerBufferState.numSame == PlayerBufferingSameStateCount) {
-                                console.log('Attempt to fix buffering position:' + playerBufferState.position + ' bufferedPosition:' + playerBufferState.bufferedPosition + ' bufferDuration:' + playerBufferState.bufferDuration);
-                                const isPausePlay = !PlayerBufferingDoPlayerReload;
-                                const isReload = PlayerBufferingDoPlayerReload;
-                                doTwitchPlayerTask(isPausePlay, isReload);
-                                playerBufferState.lastFixTime = Date.now();
-                                playerBufferState.numSame = 0;
+                            const retryDelay = fallbackReload ? 4000 : PlayerBufferingMinRepeatDelay;
+                            if (playerBufferState.numSame >= PlayerBufferingSameStateCount && now - playerBufferState.lastFixTime >= retryDelay && !recovery?.reloadIssued) {
+                                const hidden = fallbackReload && isPageHidden();
+                                if (!hidden) {
+                                    console.log('Attempt to fix buffering position:' + position + ' bufferedPosition:' + bufferedPosition + ' bufferDuration:' + bufferDuration);
+                                    const isReload = Boolean(PlayerBufferingDoPlayerReload || fallbackReload);
+                                    if (fallbackReload) {
+                                        recovery.reloadIssued = true;
+                                        console.log(`[VAFT] buffering recovery: action=reload reason=stall-after-pause-play bufferMs=${Math.round(bufferDuration * 1000)}`);
+                                    }
+                                    const attempted = doTwitchPlayerTask(!isReload, isReload);
+                                    if (fallbackReload && !attempted) {
+                                        recovery.reloadIssued = false;
+                                    } else if (attempted && !isReload && !recovery) {
+                                        playerBufferState.recovery = { reloadIssued: false, steadySamples: 0 };
+                                    }
+                                    playerBufferState.lastFixTime = now;
+                                    playerBufferState.numSame = 0;
+                                }
                             }
                         } else {
                             playerBufferState.numSame = 0;
@@ -1020,6 +1124,7 @@ twitch-videoad.js text/javascript
                         playerBufferState.position = position;
                         playerBufferState.bufferedPosition = bufferedPosition;
                         playerBufferState.bufferDuration = bufferDuration;
+                        playerBufferState.sampledAt = now;
                     } else {
                         playerBufferState.numSame = 0;
                     }
@@ -1040,6 +1145,8 @@ twitch-videoad.js text/javascript
         }
         const isLive = playerForMonitoringBuffering?.state?.props?.content?.type === 'live';
         if (playerBufferState.isLive && !isLive) {
+            playerBufferState.recovery = null;
+            playerBufferState.sampledAt = 0;
             updateAdblockBanner({
                 hasAds: false
             });
@@ -1111,8 +1218,7 @@ twitch-videoad.js text/javascript
             state: playerState
         };
     }
-    function doTwitchPlayerTask(isPausePlay, isReload) {
-        const playerAndState = getPlayerAndState();
+    function doTwitchPlayerTask(isPausePlay, isReload, playerAndState = getPlayerAndState()) {
         if (!playerAndState) {
             console.log('Could not find react root');
             return;
@@ -1135,7 +1241,7 @@ twitch-videoad.js text/javascript
         if (isPausePlay) {
             player.pause();
             player.play();
-            return;
+            return true;
         }
         if (isReload) {
             const lsKeyQuality = 'video-quality';
@@ -1175,7 +1281,7 @@ twitch-videoad.js text/javascript
                     } catch {}
                 }, 3000);
             }
-            return;
+            return true;
         }
     }
     window.reloadTwitchPlayer = () => {
@@ -1271,7 +1377,6 @@ twitch-videoad.js text/javascript
                 }
             });
         }catch{}
-        let hidden = document.__lookupGetter__('hidden');
         let webkitHidden = document.__lookupGetter__('webkitHidden');
         try {
             Object.defineProperty(document, 'hidden', {
@@ -1287,10 +1392,14 @@ twitch-videoad.js text/javascript
         };
         let wasVideoPlaying = true;
         const visibilityChange = e => {
+            const hidden = isPageHidden() || (webkitHidden && webkitHidden.apply(document) === true);
+            if (!hidden && pendingAdEndReload) {
+                tryAdEndReload(pendingAdEndReload);
+            }
             const isChrome = typeof chrome !== 'undefined';
             const videos = document.getElementsByTagName('video');
             if (videos.length > 0) {
-                if (hidden.apply(document) === true || (webkitHidden && webkitHidden.apply(document) === true)) {
+                if (hidden) {
                     wasVideoPlaying = !videos[0].paused && !videos[0].ended;
                 } else {
                     if (!playerBufferState.hasStreamStarted) {
