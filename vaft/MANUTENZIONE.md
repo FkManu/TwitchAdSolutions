@@ -22,7 +22,7 @@ Il wrapper ora attende il risultato del parsing. Se l'elaborazione fallisce, res
 
 ## Qualità durante gli annunci
 
-Durante il caricamento VAFT prova i profili in ordine `embed`, `popout`, `autoplay`, con un tentativo per profilo nei primi 1,5 secondi. Se trova una playlist pulita alla qualità già usata dal player, la seleziona subito. Se trova solo una qualità inferiore, la tiene disponibile e cerca di meglio nei profili rimanenti. La 360p resta un ripiego.
+VAFT parte dalla risoluzione e dal frame rate della variante che il player sta chiedendo al worker. Questo vale anche con qualità Auto, perché il worker vede le richieste effettive del player. Se trova una playlist pulita alla qualità corrente, la seleziona subito. Se trova solo una qualità inferiore, la tiene disponibile e cerca di meglio per altri 350 ms, entro il limite totale di 2,5 s. La 360p è uno dei possibili ripieghi.
 
 Per ogni playlist master, `getStreamForResolution` considera le varianti entro risoluzione e frame rate correnti quando questi dati sono disponibili. Scarta le famiglie di codec incompatibili note e ordina le altre varianti per risoluzione, frame rate e banda dichiarata. Il log riporta il profilo e la variante effettivamente scelti, per esempio `Blocking midroll ads (popout, 1920x1080 @ 60 fps)`.
 
@@ -46,6 +46,38 @@ Il worker numera i poll video prima del fetch. Una risposta più recente può ca
 
 Durante la stessa interruzione il worker può riprovare in anticipo un profilo HD già confermato. La prova legge la variante dalla master in cache e ha al massimo 350 ms all'interno del limite complessivo di 2,5 secondi. Se la riserva rallenta, la ricerca prosegue nell'ordine normale. [Helli24 #33](https://github.com/Helli24/TwitchAdSolutions/pull/33)
 
+### Rientro alla live con la 37.0.7 e la 37.0.8
+
+La 37.0.7 chiede una ricarica del player al primo manifest live valido se durante la pausa è stata usata una playlist alternativa o modificata. Il browser mantiene la pagina aperta. Se la scheda è in secondo piano, la richiesta aspetta che torni in primo piano. Una playlist vuota, terminata o malformata lascia il worker in attesa di una conferma valida.
+
+La 37.0.8 applica lo stesso controllo alle playlist di riserva. Se la prima prova è ancora in corso dopo 450 ms, avvia la seconda, con un massimo di due profili in corso. Una corrispondenza di risoluzione e frame rate interrompe le prove residue. `deadline=true` indica la scadenza del tempo di ricerca o della finestra di miglioramento, anche quando il worker riesce a restituire un ripiego. Il valore `elapsedMs` misura la ricerca nel worker e va letto separatamente dal tempo necessario a presentare il video.
+
+### Laboratorio di riproduzione
+
+Con Node.js 24, FFmpeg con `libx264` e AAC nel PATH e Playwright, esegui dalla radice del repo. Playwright può essere installato anche fuori dal checkout indicando il percorso del modulo con `VAFT_LAB_PLAYWRIGHT`.
+
+```powershell
+npx playwright install chromium firefox webkit
+node vaft/test/playback-lab.cjs
+```
+
+`VAFT_LAB_FFMPEG` seleziona un eseguibile FFmpeg, `VAFT_LAB_EDGE` permette di usare Edge per il caso Chromium e `PLAYWRIGHT_BROWSERS_PATH` indica la cartella dei browser Playwright. `VAFT_LAB_ENGINES` e `VAFT_LAB_QUALITIES` selezionano liste separate da virgole, per esempio `chromium,firefox` e `360,1080`. La cartella indicata da `VAFT_LAB_OUTPUT`, predefinita a `vaft-playback-lab` nella directory temporanea, contiene i segmenti generati e l'ultimo `results.ndjson`. Ogni esecuzione riscrive il log.
+
+Il laboratorio intercetta tutte le richieste HTTP dei browser di prova. Usa il worker VAFT dei due formati, un adattatore che riproduce la chiamata `setSrc` e un elemento video nativo con buffer MSE separati per H.264 e AAC. Confronta 160p, 360p e 480p a 30 fps e 720p e 1080p a 60 fps. Il caso con banda più ristretta alterna limiti di 4,2–7,1 Mbps per risorsa, aggiunge latenza, impone un passaggio 1080p → 360p → 1080p e, su Chromium, un rallentamento CPU di 4×. Il primo profilo resta volutamente in sospeso per oltre tre secondi. Nel controllo diretto, audio e video hanno un buco relativo di circa tre secondi e il test richiede che questo provochi un'attesa effettiva.
+
+Il log registra il tempo di selezione, la risoluzione decodificata durante la pausa, il tempo dal primo poll live al primo fotogramma presentato, il numero di ricariche, l'avanzamento, eventuali attese e salti all'indietro e gli intervalli nei due buffer. Il caso ottiene `passed` se la riserva è pronta entro due secondi, il rientro usa una sola ricarica, il primo fotogramma arriva entro tre secondi e audio e video coprono i sette secondi osservati senza attese o salti visibili nei timestamp. Le prove misurano il comportamento del browser sui segmenti sintetici. Il modello di banda simula i trasferimenti per risorsa e il test di continuità dei buffer non misura il sincronismo labiale. Il laboratorio può segnare `unsupported` se un browser non espone le API di misurazione o il supporto ai codec richiesti.
+
+#### Risultati della 37.0.8 su Windows
+
+| Prova | Selezione riserva | Primo fotogramma dopo il rientro |
+| --- | --- | --- |
+| Edge e Firefox, 20 casi con qualità invariata | 535–558 ms | 317–898 ms |
+| Edge e Firefox, 4 casi con banda variabile e ripiego | 990–1005 ms | 1673–1690 ms |
+
+Tutti i 24 casi hanno usato una sola ricarica e sono avanzati per almeno 6,89 s nella finestra di sette secondi. Il log riporta zero attese, stalli o salti all'indietro e la copertura di entrambi i buffer lungo la riproduzione osservata. Con rientro diretto entrambe le sessioni di controllo si sono fermate vicino al secondo 6 dopo circa 1,3 s di avanzamento, mentre il buffer video arrivava fino al secondo 19 e quello audio riprendeva al secondo 9.
+
+Lo stesso test di ingresso a 360p con la 37.0.7 ha considerato un solo profilo ed esaurito i 2,5 s prima di poter selezionare la riserva, in entrambi i formati. I test delle playlist sono 86, tutti passati. La build WebKit di Playwright su Windows ha restituito `unsupported` per il percorso H.264/AAC del laboratorio.
+
 ### Flusso di prova e rilascio
 
 1. Registra il sintomo e la versione in uso. Se mancano i messaggi del worker, parti dall'iniezione dello script. Se manca una qualità o una playlist si blocca, parti dal ramo master. Se il player resta in buffering a playlist valida, parti dal monitor del player.
@@ -55,7 +87,7 @@ Durante la stessa interruzione il worker può riprovare in anticipo un profilo H
    node --test vaft/test/playlist.test.cjs
    ```
 
-3. Apri una pull request verso `main` nella repository di Free Adv Twitch Script. Il workflow `VAFT offline tests` esegue gli stessi controlli in GitHub Actions. Verifica anche l'iniezione e la riproduzione in un profilo browser di prova prima del merge.
+3. Apri una pull request nel fork `FkManu/TwitchAdSolutions`. Il workflow `VAFT offline tests` esegue i controlli delle playlist in GitHub Actions. Verifica anche l'iniezione e la riproduzione in un profilo browser di prova prima del merge.
 4. Allinea `@version` e il valore di `vaftBuild` in entrambi i file. Dopo i controlli, crea manualmente una bozza di release GitHub per il tag corrispondente, per esempio `v37.0.1`, e verifica che punti al commit collaudato. Aggiungi alle note i link Raw fissati a quel commit per entrambi gli script. Lo userscript usa `@downloadURL none` per mantenere il passaggio alla versione successiva manuale. [Release di GitHub](https://docs.github.com/en/repositories/releasing-projects-on-github/managing-releases-in-a-repository)
 
-Il collaudo di questa patch è offline. La compatibilità con il player Twitch attuale richiede una verifica nel browser.
+Per collaudare un annuncio su Twitch, annota versione, browser, qualità Auto o manuale e le righe `Blocking`, `Finished blocking ads`, `ad return timeline` ed eventuali `buffering recovery`. Indica anche il momento in cui l'immagine torna a muoversi o si ripete. Bastano le righe di diagnostica VAFT, senza manifest, URL dei segmenti o token.

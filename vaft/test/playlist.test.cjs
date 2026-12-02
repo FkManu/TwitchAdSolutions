@@ -189,7 +189,7 @@ function waitForNetworkAbort(signal) {
     });
 }
 
-async function runNetworkFixture(filename, { cache, reply, searchMs = 250, upgradeMs = 45, relay = false }) {
+async function runNetworkFixture(filename, { cache, reply, searchMs = 250, upgradeMs = 45, relay = false, hedgeMs, profiles }) {
     const messages = [];
     const { worker, warnings, logs, emitWorkerMessage } = loadWorker(filename, async (url, options) => {
         if (url === legacyMasterUrl) return new Response(masterPlaylist(live1080));
@@ -198,6 +198,8 @@ async function runNetworkFixture(filename, { cache, reply, searchMs = 250, upgra
     });
     worker.BackupSearchBudgetMs = searchMs;
     worker.BackupUpgradeBudgetMs = upgradeMs;
+    if (hedgeMs !== undefined) worker.BackupProfileHedgeDelayMs = hedgeMs;
+    if (profiles) worker.BackupPlayerTypes = profiles;
     worker.postMessage = message => {
         messages.push(message.key);
         if (relay) emitWorkerMessage(message);
@@ -606,6 +608,73 @@ for (const filename of ['vaft-ublock-origin.js', 'vaft.user.js']) {
             assert.ok(logs.some(line => line.includes('no-usable-variant') && line.includes('deadline=true')));
         });
 
+        for (const available of [best, low]) {
+            await t.test(`probes a reachable ${available.resolution} profile while the first one stalls`, { timeout: 1500 }, async () => {
+                const blocked = variant('blocked-1080', '1920x1080', 60);
+                const requests = [];
+                let blockedSignal;
+                const { result, logs } = await runNetworkFixture(filename, {
+                    cache: { embed: blocked, popout: available },
+                    profiles: ['embed', 'popout'],
+                    hedgeMs: 20,
+                    reply(url, { signal }) {
+                        requests.push(url);
+                        if (url === blocked.url) {
+                            blockedSignal = signal;
+                            return waitForNetworkAbort(signal);
+                        }
+                        assert.ok(!blockedSignal.aborted);
+                        return new Response(mediaPlaylist);
+                    }
+                });
+                assert.equal(result, mediaPlaylist);
+                assert.deepEqual(requests, [blocked.url, available.url]);
+                assert.ok(blockedSignal.aborted);
+                assert.ok(logs.some(line => line.includes(available === best ? 'reason=matched-quality' : 'reason=lower-quality')));
+            });
+        }
+
+        await t.test('excludes a partial playlist with no media URI before choosing a usable fallback', { timeout: 1500 }, async () => {
+            const requests = [];
+            const { result } = await runNetworkFixture(filename, {
+                cache: { embed: best, popout: low },
+                profiles: ['embed', 'popout'],
+                reply(url) {
+                    requests.push(url);
+                    return new Response(url === best.url ? '#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-PART:DURATION=0.5\n' : mediaPlaylist);
+                }
+            });
+            assert.deepEqual(requests, [best.url, low.url]);
+            assert.equal(result, mediaPlaylist);
+        });
+
+        await t.test('accepts a live playlist with a low-latency media part', { timeout: 1500 }, async () => {
+            const parts = '#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-PART:DURATION=0.5,URI="part.m4s"\n';
+            const { result } = await runNetworkFixture(filename, {
+                cache: { embed: best },
+                profiles: ['embed'],
+                reply(url) {
+                    assert.equal(url, best.url);
+                    return new Response(parts);
+                }
+            });
+            assert.equal(result, parts);
+        });
+
+        await t.test('keeps at most two active backup profiles when all probes stall', { timeout: 1500 }, async () => {
+            const requests = [];
+            const { result } = await runNetworkFixture(filename, {
+                cache: { embed: best, popout: hd, autoplay: low },
+                hedgeMs: 20,
+                reply(url, { signal }) {
+                    requests.push(url);
+                    return waitForNetworkAbort(signal);
+                }
+            });
+            assert.deepEqual(requests, [best.url, hd.url]);
+            assert.equal(result, adPlaylist);
+        });
+
         await t.test('cancels a slow page relay after a usable alternate stream is ready', { timeout: 1500 }, async () => {
             let relaySignal;
             const { result, messages } = await runNetworkFixture(filename, {
@@ -834,7 +903,7 @@ for (const filename of ['vaft-ublock-origin.js', 'vaft.user.js']) {
 
                 actions.length = 0;
                 if (!directMode && !loseBackup) {
-                    for (const unplayable of ['not a playlist', '#EXTM3U\n#EXT-X-TARGETDURATION:2\n', `${resumedPlaylist}#EXT-X-ENDLIST\n`]) {
+                    for (const unplayable of ['not a playlist', '#EXTM3U\n#EXT-X-TARGETDURATION:2\n', '#EXTM3U\n#EXTINF:2,live\n', `${resumedPlaylist}#EXT-X-ENDLIST\n`]) {
                         incomingPlaylist = unplayable;
                         assert.equal(await (await worker.fetch(live.url)).text(), unplayable);
                         assert.equal(stream.IsShowingAd, true);

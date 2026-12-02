@@ -25,7 +25,7 @@ twitch-videoad.js text/javascript
 (function() {
     if ( /(^|\.)twitch\.tv$/.test(document.location.hostname) === false ) { return; }
     'use strict';
-    const vaftBuild = '37.0.7';
+    const vaftBuild = '37.0.8';
     const ourTwitchAdSolutionsVersion = 24;// Used to prevent conflicts with outdated versions of the scripts
     if (typeof window.twitchAdSolutionsVersion !== 'undefined' && window.twitchAdSolutionsVersion >= ourTwitchAdSolutionsVersion) {
         console.log("skipping vaft as there's another script active. ourVersion:" + ourTwitchAdSolutionsVersion + " activeVersion:" + window.twitchAdSolutionsVersion);
@@ -45,6 +45,7 @@ twitch-videoad.js text/javascript
         scope.FallbackPlayerType = 'embed';
         scope.BackupSearchBudgetMs = 2500;
         scope.BackupUpgradeBudgetMs = 350;
+        scope.BackupProfileHedgeDelayMs = 450;
         scope.ForceAccessTokenPlayerType = 'popout';
         scope.SkipPlayerReloadOnHevc = false;// If true this will skip player reload on streams which have 2k/4k quality (if you enable this and you use the 2k/4k quality setting you'll get error #4000 / #3000 / spinning wheel on chrome based browsers)
         scope.AlwaysReloadPlayerOnAd = false;// Always pause/play when entering/leaving ads
@@ -151,6 +152,7 @@ twitch-videoad.js text/javascript
                     ${getVideoCodecFamily.toString()}
                     ${compareStreamQuality.toString()}
                     ${getStreamForResolution.toString()}
+                    ${isPlayableLivePlaylist.toString()}
                     ${getAdResumeWindow.toString()}
                     ${processM3U8.toString()}
                     ${hookWorkerFetch.toString()}
@@ -316,7 +318,7 @@ twitch-videoad.js text/javascript
             let latest = streamInfo.LatestMediaRequest;
             if (!latest || sequence > latest.sequence) {
                 const hasAds = original.includes(AdSignifier) || SimulatedAdsDepth > 0;
-                if (!hasAds && streamInfo.IsShowingAd && (!original.trimStart().startsWith('#EXTM3U') || !/^#EXT(?:INF|-X-PART):/m.test(original) || /^#EXT-X-ENDLIST\s*$/m.test(original))) {
+                if (!hasAds && streamInfo.IsShowingAd && !isPlayableLivePlaylist(original)) {
                     // An empty, invalid or ended playlist does not confirm a return to live playback.
                     return original;
                 }
@@ -567,6 +569,24 @@ twitch-videoad.js text/javascript
         }
         return best;
     }
+    function isPlayableLivePlaylist(text) {
+        const lines = text?.trim().split(/\r?\n/);
+        if (lines?.[0].trimEnd() !== '#EXTM3U' || lines.some(line => line.trim() === '#EXT-X-ENDLIST')) {
+            return false;
+        }
+        let hasSegmentTag = false;
+        for (const rawLine of lines) {
+            const line = rawLine.trim();
+            if (line.startsWith('#EXTINF:')) {
+                hasSegmentTag = true;
+            } else if (line.startsWith('#EXT-X-PART:') && /(?:^|,)\s*URI="[^"]+"/.test(line.slice('#EXT-X-PART:'.length))) {
+                return true;
+            } else if (hasSegmentTag && line && !line.startsWith('#')) {
+                return true;
+            }
+        }
+        return false;
+    }
     function getAdResumeWindow(playlist) {
         const sequence = Number(playlist.match(/^#EXT-X-MEDIA-SEQUENCE:(\d+)\s*$/m)?.[1]);
         const unknown = { sequence: Number.isSafeInteger(sequence) ? sequence : null, startMs: null, endMs: null };
@@ -662,13 +682,24 @@ twitch-videoad.js text/javascript
             const searchController = new AbortController();
             request.searchController = searchController;
             const { signal } = searchController;
-            const searchTimer = setTimeout(() => searchController.abort(), BackupSearchBudgetMs);
+            let deadlineReached = false;
+            function endSearchAtDeadline() {
+                deadlineReached = true;
+                searchController.abort();
+            }
+            const searchTimer = setTimeout(endSearchAtDeadline, BackupSearchBudgetMs);
             let upgradeTimer;
             function keepCleanBackup(candidate) {
+                if (backup && compareStreamQuality(candidate.variant, backup.variant) <= 0) {
+                    return;
+                }
                 if (!backup && !candidate.variant.matchesCurrentQuality) {
-                    upgradeTimer = setTimeout(() => searchController.abort(), BackupUpgradeBudgetMs);
+                    upgradeTimer = setTimeout(endSearchAtDeadline, BackupUpgradeBudgetMs);
                 }
                 backup = candidate;
+                if (candidate.variant.matchesCurrentQuality) {
+                    searchController.abort();
+                }
             }
             async function readBackupPlaylist(variant, requestSignal) {
                 const response = variant ? await realFetch(variant.url, { signal: requestSignal }) : null;
@@ -676,10 +707,90 @@ twitch-videoad.js text/javascript
                     return null;
                 }
                 const playlist = await response.text();
-                return requestSignal.aborted ? null : playlist;
+                return !requestSignal.aborted && isPlayableLivePlaylist(playlist) ? playlist : null;
             }
             // During reloads, try each player type once before retrying on the next playlist request.
             const attemptsPerPlayer = streamInfo.LastPlayerReload > Date.now() - PlayerReloadMinimalRequestsTime ? 1 : 2;
+            async function probeProfile(playerTypeIndex) {
+                profilesTried++;
+                const playerType = BackupPlayerTypes[playerTypeIndex];
+                const realPlayerType = playerType.replace('-CACHED', '');
+                const isFullyCachedPlayerType = playerType != realPlayerType;
+                for (let i = 0; !signal.aborted && i < attemptsPerPlayer; i++) {
+                    // This caches the m3u8 if it doesn't have ads. If the already existing cache has ads it fetches a new version (second loop)
+                    let isFreshM3u8 = false;
+                    let encodingsM3u8 = streamInfo.BackupEncodingsM3U8Cache[playerType];
+                    if (!encodingsM3u8) {
+                        isFreshM3u8 = true;
+                        try {
+                            const accessTokenResponse = await getAccessToken(streamInfo.ChannelName, realPlayerType, signal);
+                            if (accessTokenResponse.status === 200 && !signal.aborted) {
+                                const accessToken = await accessTokenResponse.json();
+                                if (signal.aborted) {
+                                    break;
+                                }
+                                const urlInfo = new URL('https://usher.ttvnw.net/api/' + (V2API ? 'v2/' : '') + 'channel/hls/' + streamInfo.ChannelName + '.m3u8' + streamInfo.UsherParams);
+                                urlInfo.searchParams.set('sig', accessToken.data.streamPlaybackAccessToken.signature);
+                                urlInfo.searchParams.set('token', accessToken.data.streamPlaybackAccessToken.value);
+                                const encodingsM3u8Response = await realFetch(urlInfo.href, { signal });
+                                if (encodingsM3u8Response.status === 200) {
+                                    encodingsM3u8 = await encodingsM3u8Response.text();
+                                    if (signal.aborted) {
+                                        break;
+                                    }
+                                    streamInfo.BackupEncodingsM3U8Cache[playerType] = encodingsM3u8;
+                                }
+                            }
+                        } catch (err) {}
+                    }
+                    if (!signal.aborted && encodingsM3u8) {
+                        try {
+                            const variant = getStreamForResolution(encodingsM3u8, currentResolution);
+                            if (variant && backup && compareStreamQuality(variant, backup.variant) <= 0) {
+                                break;
+                            }
+                            const m3u8Text = await readBackupPlaylist(variant, signal);
+                            if (m3u8Text) {
+                                const candidate = { playerType, variant, text: m3u8Text };
+                                if (!m3u8Text.includes(AdSignifier) && (SimulatedAdsDepth == 0 || playerTypeIndex >= SimulatedAdsDepth - 1)) {
+                                    keepCleanBackup(candidate);
+                                    break;
+                                }
+                                if (playerType === FallbackPlayerType || (!fallback && playerTypeIndex === BackupPlayerTypes.length - 1)) {
+                                    fallback = candidate;
+                                }
+                                if (isFullyCachedPlayerType) {
+                                    break;
+                                }
+                            }
+                        } catch (err) {}
+                    }
+                    if (signal.aborted) {
+                        break;
+                    }
+                    streamInfo.BackupEncodingsM3U8Cache[playerType] = null;
+                    if (isFreshM3u8) {
+                        break;
+                    }
+                }
+            }
+            function waitForProbe(active, canHedge) {
+                return new Promise(resolve => {
+                    let timer;
+                    const wake = () => {
+                        clearTimeout(timer);
+                        signal.removeEventListener('abort', wake);
+                        resolve();
+                    };
+                    signal.addEventListener('abort', wake, { once: true });
+                    if (canHedge) {
+                        timer = setTimeout(wake, BackupProfileHedgeDelayMs);
+                    }
+                    for (const probe of active) {
+                        probe.then(wake, wake);
+                    }
+                });
+            }
             try {
                 const preferred = streamInfo.PreferredBackupProfile;
                 const cachedMaster = BackupPlayerTypes.indexOf(preferred) > 0 ? streamInfo.BackupEncodingsM3U8Cache[preferred] : null;
@@ -701,67 +812,20 @@ twitch-videoad.js text/javascript
                         clearTimeout(probeTimer);
                     }
                 }
-                for (let playerTypeIndex = 0; !signal.aborted && !backup?.variant.matchesCurrentQuality && playerTypeIndex < BackupPlayerTypes.length; playerTypeIndex++) {
-                    profilesTried++;
-                    const playerType = BackupPlayerTypes[playerTypeIndex];
-                    const realPlayerType = playerType.replace('-CACHED', '');
-                    const isFullyCachedPlayerType = playerType != realPlayerType;
-                    for (let i = 0; !signal.aborted && i < attemptsPerPlayer; i++) {
-                        // This caches the m3u8 if it doesn't have ads. If the already existing cache has ads it fetches a new version (second loop)
-                        let isFreshM3u8 = false;
-                        let encodingsM3u8 = streamInfo.BackupEncodingsM3U8Cache[playerType];
-                        if (!encodingsM3u8) {
-                            isFreshM3u8 = true;
-                            try {
-                                const accessTokenResponse = await getAccessToken(streamInfo.ChannelName, realPlayerType, signal);
-                                if (accessTokenResponse.status === 200 && !signal.aborted) {
-                                    const accessToken = await accessTokenResponse.json();
-                                     if (signal.aborted) {
-                                         break;
-                                     }
-                                    const urlInfo = new URL('https://usher.ttvnw.net/api/' + (V2API ? 'v2/' : '') + 'channel/hls/' + streamInfo.ChannelName + '.m3u8' + streamInfo.UsherParams);
-                                    urlInfo.searchParams.set('sig', accessToken.data.streamPlaybackAccessToken.signature);
-                                    urlInfo.searchParams.set('token', accessToken.data.streamPlaybackAccessToken.value);
-                                    const encodingsM3u8Response = await realFetch(urlInfo.href, { signal });
-                                    if (encodingsM3u8Response.status === 200) {
-                                        encodingsM3u8 = await encodingsM3u8Response.text();
-                                        if (signal.aborted) {
-                                            break;
-                                        }
-                                        streamInfo.BackupEncodingsM3U8Cache[playerType] = encodingsM3u8;
-                                    }
-                                }
-                            } catch (err) {}
-                        }
-                        if (!signal.aborted && encodingsM3u8) {
-                            try {
-                                const variant = getStreamForResolution(encodingsM3u8, currentResolution);
-                                if (variant && backup && compareStreamQuality(variant, backup.variant) <= 0) {
-                                    break;
-                                }
-                                const m3u8Text = await readBackupPlaylist(variant, signal);
-                                if (m3u8Text) {
-                                    const candidate = { playerType, variant, text: m3u8Text };
-                                    if (!m3u8Text.includes(AdSignifier) && (SimulatedAdsDepth == 0 || playerTypeIndex >= SimulatedAdsDepth - 1)) {
-                                        keepCleanBackup(candidate);
-                                        break;
-                                    }
-                                    if (playerType === FallbackPlayerType || (!fallback && playerTypeIndex === BackupPlayerTypes.length - 1)) {
-                                        fallback = candidate;
-                                    }
-                                    if (isFullyCachedPlayerType) {
-                                        break;
-                                    }
-                                }
-                            } catch (err) {}
-                        }
-                        if (signal.aborted) {
-                            break;
-                        }
-                        streamInfo.BackupEncodingsM3U8Cache[playerType] = null;
-                        if (isFreshM3u8) {
-                            break;
-                        }
+                const active = new Set();
+                let nextProfile = 0;
+                function startProfile() {
+                    const probe = probeProfile(nextProfile++).finally(() => active.delete(probe));
+                    active.add(probe);
+                }
+                // A slow profile must leave room for a second probe within the same budget.
+                while (!signal.aborted && (active.size || nextProfile < BackupPlayerTypes.length)) {
+                    if (!active.size) {
+                        startProfile();
+                    }
+                    await waitForProbe(active, active.size < 2 && nextProfile < BackupPlayerTypes.length);
+                    if (!signal.aborted && active.size < 2 && nextProfile < BackupPlayerTypes.length) {
+                        startProfile();
                     }
                 }
             } finally {
@@ -785,7 +849,7 @@ twitch-videoad.js text/javascript
             const reason = backup?.variant.matchesCurrentQuality ? 'matched-quality'
                 : backup ? 'lower-quality'
                 : fallback ? 'fallback-profile' : 'no-usable-variant';
-            const decision = `${label}, ${reason}, ${signal.aborted}`;
+            const decision = `${label}, ${reason}, ${deadlineReached}`;
             if (streamInfo.ActiveBackupVariant !== decision) {
                 streamInfo.ActiveBackupVariant = decision;
                 const targetResolution = /^\d+x\d+$/.test(currentResolution.Resolution) ? currentResolution.Resolution : 'unknown';
@@ -798,7 +862,7 @@ twitch-videoad.js text/javascript
                     `reason=${reason}`,
                     `profiles=${profilesTried}`,
                     `elapsedMs=${elapsedMs}`,
-                    `deadline=${signal.aborted}`
+                    `deadline=${deadlineReached}`
                 ];
                 console.log(`Blocking ${adKind} (${label}) [VAFT] ${diagnostics.join(' ')}`);
             }
