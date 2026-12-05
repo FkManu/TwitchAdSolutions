@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Free Adv Twitch Script
 // @namespace    https://github.com/pixeltris/TwitchAdSolutions
-// @version      37.0.8
+// @version      37.0.9
 // @description  Multiple solutions for blocking Twitch ads (vaft)
 // @downloadURL  none
 // @author       https://github.com/cleanlock/VideoAdBlockForTwitch#credits
@@ -35,7 +35,7 @@
  */
 (function() {
     'use strict';
-    const vaftBuild = '37.0.8';
+    const vaftBuild = '37.0.9';
     const ourTwitchAdSolutionsVersion = 24;// Used to prevent conflicts with outdated versions of the scripts
     if (typeof window.twitchAdSolutionsVersion !== 'undefined' && window.twitchAdSolutionsVersion >= ourTwitchAdSolutionsVersion) {
         console.log("skipping vaft as there's another script active. ourVersion:" + ourTwitchAdSolutionsVersion + " activeVersion:" + window.twitchAdSolutionsVersion);
@@ -1027,7 +1027,7 @@
         }
         tryAdEndReload(request);
     }
-    function tryAdEndReload(request) {
+    function tryAdEndReload(request, stalledPlayer = null) {
         if (pendingAdEndReload !== request) {
             return;
         }
@@ -1035,10 +1035,10 @@
             pendingAdEndReload = null;
             return;
         }
-        if (isPageHidden() || request.retryScheduled) {
+        if (request.retryScheduled || (isPageHidden() && !stalledPlayer)) {
             return;
         }
-        const playerAndState = getPlayerAndState();
+        const playerAndState = stalledPlayer ?? getPlayerAndState();
         if (!playerAndState?.player || !playerAndState.state) {
             if (request.retries === 3) {
                 pendingAdEndReload = null;
@@ -1057,6 +1057,9 @@
         try {
             if (doTwitchPlayerTask(false, true, playerAndState)) {
                 lastAdEndReload = { channelName: request.channelName, href: request.href, at: Date.now() };
+                if (stalledPlayer) {
+                    console.log('[VAFT] ad-end player reload: reason=hidden-stall');
+                }
             }
         } catch {
             console.warn('[VAFT] ad-end player reload failed');
@@ -1162,18 +1165,24 @@
                         }
                         const fallbackReload = !PlayerBufferingDoPlayerReload && recovery && bufferDuration >= 2;
                         const gapJump = fallbackReload && elapsed > 0 && advance > 0 && advance <= elapsed * 0.25;
+                        const hiddenAdReload = pendingAdEndReload?.channelName === playerBufferState.channelName &&
+                            !player.core?.paused && bufferDuration >= 0 && bufferDuration < PlayerBufferingDangerZone && isPageHidden()
+                            ? pendingAdEndReload : null;
+                        const isStalled = advance === 0 || (!hiddenAdReload && (gapJump || bufferDuration < PlayerBufferingDangerZone));
                         //console.log('position:' + position + ' bufferDuration:' + bufferDuration + ' bufferPosition:' + bufferedPosition + ' state: ' + player.core?.state?.state + ' started: ' + playerBufferState.hasStreamStarted);
                         // NOTE: This could be improved. It currently lets the player fully eat the full buffer before it triggers pause/play
                         if (playerBufferState.hasStreamStarted &&
                             (!PlayerBufferingPrerollCheckEnabled || position > PlayerBufferingPrerollCheckOffset) &&
-                            (advance === 0 || gapJump || bufferDuration < PlayerBufferingDangerZone) &&
+                            isStalled &&
                             playerBufferState.bufferedPosition == bufferedPosition &&
                             playerBufferState.bufferDuration >= bufferDuration &&
                             (position != 0 || bufferedPosition != 0 || bufferDuration != 0)
                         ) {
                             playerBufferState.numSame++;
                             const retryDelay = fallbackReload ? 4000 : PlayerBufferingMinRepeatDelay;
-                            if (playerBufferState.numSame >= PlayerBufferingSameStateCount && now - playerBufferState.lastFixTime >= retryDelay && !recovery?.reloadIssued) {
+                            if (hiddenAdReload && playerBufferState.numSame >= PlayerBufferingSameStateCount) {
+                                tryAdEndReload(hiddenAdReload, playerForMonitoringBuffering);
+                            } else if (playerBufferState.numSame >= PlayerBufferingSameStateCount && now - playerBufferState.lastFixTime >= retryDelay && !recovery?.reloadIssued) {
                                 const hidden = fallbackReload && isPageHidden();
                                 if (!hidden) {
                                     console.log('Attempt to fix buffering position:' + position + ' bufferedPosition:' + bufferedPosition + ' bufferDuration:' + bufferDuration);

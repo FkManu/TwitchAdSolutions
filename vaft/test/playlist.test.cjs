@@ -334,6 +334,33 @@ for (const filename of ['vaft-ublock-origin.js', 'vaft.user.js']) {
             }
         });
 
+        await t.test('recovers once from an exhausted buffer after an ad in a hidden tab', () => {
+            const { page, state, player, calls, logs, visibility, emitWorkerMessage, tick } = loadBufferingMonitor(filename);
+            page.document.location = { pathname: '/fixture', href: 'https://www.twitch.tv/fixture' };
+            Object.defineProperty(page.document, 'hidden', { get: () => false });
+            visibility.hidden = true;
+            emitWorkerMessage({ key: 'ReloadPlayerAfterAd', value: 'fixture' });
+            assert.deepEqual(calls, []);
+
+            player.getBufferDuration = () => 0.1;
+            tick(6, 0.6);
+            assert.deepEqual(calls, []);
+            state.bufferedPosition = state.position + 0.1;
+            player.paused = true;
+            tick(6);
+            assert.deepEqual(calls, []);
+            player.paused = false;
+            tick(3);
+            assert.deepEqual(calls, []);
+            tick(1);
+            assert.deepEqual(calls, ['reload', 'play']);
+            assert.ok(logs.some(message => message.includes('reason=hidden-stall')));
+
+            visibility.hidden = false;
+            tick(6, 0.6);
+            assert.equal(calls.filter(action => action === 'reload').length, 1);
+        });
+
         await t.test('waits briefly for a slow player to mount before issuing one ad-end refresh', () => {
             const { page, calls, emitWorkerMessage, pageTimers } = loadBufferingMonitor(filename);
             page.document.location = { pathname: '/fixture', href: 'https://www.twitch.tv/fixture' };

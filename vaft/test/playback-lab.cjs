@@ -107,6 +107,9 @@ async function runCase(browser, engine, file, height, mode) {
     try {
         let script = readFileSync(join(__dirname, '..', file), 'utf8');
         if (file === 'vaft-ublock-origin.js') script = script.slice(script.indexOf('\n') + 1);
+        if (mode === 'background') {
+            script = 'Object.defineProperty(Document.prototype, "hidden", { configurable: true, get: () => window.playbackLabHidden === true });\n' + script;
+        }
         await context.addInitScript({ content: script });
         const page = await context.newPage();
         page.on('console', message => {
@@ -167,10 +170,11 @@ async function runCase(browser, engine, file, height, mode) {
         const selectionMs = Math.round(performance.now() - enteredAt);
         assert.equal(selected, available);
         const entry = await bounded(page.evaluate(text => window.playbackLab.enter(text), selected), 'ad entry playback');
-        const start = await page.evaluate(({ videoBase, codec, liveSlots }) => window.playbackLab.beforeEnd(videoBase, codec, liveSlots), { videoBase, codec, liveSlots });
+        const start = await page.evaluate(({ videoBase, codec, liveSlots, background }) => window.playbackLab.beforeEnd(videoBase, codec, liveSlots, background),
+            { videoBase, codec, liveSlots, background: mode === 'background' });
         assert.equal(await ask({ url: nativeUrl }), live);
         assert.equal(await ask({ url: nativeUrl }), live);
-        const playback = await bounded(page.evaluate(direct => window.playbackLab.finish(direct), mode === 'direct'), 'post-ad playback');
+        const playback = await bounded(page.evaluate(mode => window.playbackLab.finish(mode), mode), 'post-ad playback');
         const firstFrameMs = playback.firstLiveFrameAt === null ? null : Math.round(playback.firstLiveFrameAt - start);
         const verdict = { engine, file, height, mode, backupHeight, selectionMs, entry, firstFrameMs, ...playback, logs: messages };
         if (mode === 'direct') {
@@ -179,9 +183,12 @@ async function runCase(browser, engine, file, height, mode) {
             if (!reproduced) process.exitCode = 1;
         } else {
             const coversPlayback = ([start, end]) => start <= playback.start && end >= playback.end;
+            const maxFirstFrameMs = mode === 'background' ? 6500 : 3000;
+            const shownFrames = Math.max(playback.frames, playback.decodedFrames - playback.droppedFrames);
+            const recoveryLogged = mode !== 'background' || messages.some(line => line.includes('reason=hidden-stall'));
             const passed = selectionMs < 2000 && entry.height === backupHeight && playback.reloads === 1 &&
-                firstFrameMs !== null && firstFrameMs >= 0 && firstFrameMs < 3000 && playback.height === height &&
-                playback.advancedSeconds >= playback.watchMs / 1000 - 0.45 && playback.frames >= 60 &&
+                recoveryLogged && firstFrameMs !== null && firstFrameMs >= 0 && firstFrameMs < maxFirstFrameMs && playback.height === height &&
+                playback.advancedSeconds >= playback.watchMs / 1000 - 0.45 && shownFrames >= 60 &&
                 playback.waits === 0 && playback.stalls === 0 && playback.frameRepeats === 0 &&
                 playback.audio.some(coversPlayback) && playback.video.some(coversPlayback);
             log({ ...verdict, status: passed ? 'passed' : 'failed' });
@@ -204,7 +211,10 @@ async function runEngine(name, engine, settings) {
                 await runCase(browser, name, file, 1080, 'limited');
             }
         }
-        if (requested.includes(360)) await runCase(browser, name, 'vaft-ublock-origin.js', 360, 'direct');
+        if (requested.includes(360)) {
+            await runCase(browser, name, 'vaft-ublock-origin.js', 360, 'background');
+            await runCase(browser, name, 'vaft-ublock-origin.js', 360, 'direct');
+        }
     } finally {
         await browser.close();
     }

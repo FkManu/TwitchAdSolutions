@@ -106,9 +106,14 @@
     }
 
     let endPlan;
+    let notifyReload;
+    const pendingReload = new Promise(resolve => { notifyReload = resolve; });
     const player = {
         core: null,
-        isPaused: () => false,
+        isPaused: () => Boolean(player.core && video.paused),
+        getState: () => video.paused ? 'Paused' : 'Playing',
+        getBufferDuration: () => Math.max(0, player.core.state.bufferedPosition - video.currentTime),
+        pause() {},
         play() {},
         getHTMLVideoElement: () => video
     };
@@ -121,6 +126,7 @@
                 reloads++;
                 afterAd = startSource(endPlan.videoBase, endPlan.codec, endPlan.audioSlots, endPlan.audioSlots[0] + 0.1, true);
                 afterAd.catch(() => {});
+                notifyReload();
             }
         }
     };
@@ -150,31 +156,51 @@
             await seeked;
             return entry;
         },
-        beforeEnd(videoBase, codec, liveSlots) {
+        beforeEnd(videoBase, codec, liveSlots, background) {
             endPlan = { videoBase, codec, videoSlots: liveSlots.slice(1), audioSlots: liveSlots.slice(4) };
+            if (background) {
+                player.core = { state: {
+                    path: `${location.origin}/api/channel/hls/fixture.m3u8`,
+                    get position() { return video.currentTime; },
+                    get bufferedPosition() {
+                        return video.buffered.length ? video.buffered.end(video.buffered.length - 1) : 0;
+                    }
+                } };
+                window.playbackLabHidden = true;
+            }
             return performance.now();
         },
-        async finish(direct) {
+        async finish(mode) {
+            const direct = mode === 'direct';
             if (!direct) {
+                if (mode === 'background') {
+                    await pendingReload;
+                }
                 if (!afterAd) throw new Error('No reload from playback worker');
                 await afterAd;
             }
             const start = video.currentTime;
             const startFrames = frames;
+            const startQuality = video.getVideoPlaybackQuality?.();
             const before = { ...durations };
             const directAppend = direct && addSegments(active, endPlan.videoBase, endPlan.videoSlots, endPlan.audioSlots);
             const began = performance.now();
             await Promise.all([directAppend, new Promise(resolve => setTimeout(resolve, direct ? 3100 : 7000))]);
             const watchMs = Math.round(performance.now() - began);
             const end = video.currentTime;
-            const decoded = frames - startFrames;
+            const presented = frames - startFrames;
+            const endQuality = video.getVideoPlaybackQuality?.();
+            const decoded = endQuality && startQuality ? endQuality.totalVideoFrames - startQuality.totalVideoFrames : null;
+            const dropped = endQuality && startQuality ? endQuality.droppedVideoFrames - startQuality.droppedVideoFrames : null;
             await active.tail;
             return {
                 reloads,
                 start,
                 end,
                 advancedSeconds: Number((end - start).toFixed(3)),
-                frames: decoded,
+                frames: presented,
+                decodedFrames: decoded,
+                droppedFrames: dropped,
                 frameRepeats,
                 watchMs,
                 height: video.videoHeight,

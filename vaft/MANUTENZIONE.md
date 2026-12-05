@@ -52,6 +52,8 @@ La 37.0.7 chiede una ricarica del player al primo manifest live valido se durant
 
 La 37.0.8 applica lo stesso controllo alle playlist di riserva. Se la prima prova è ancora in corso dopo 450 ms, avvia la seconda, con un massimo di due profili in corso. Una corrispondenza di risoluzione e frame rate interrompe le prove residue. `deadline=true` indica la scadenza del tempo di ricerca o della finestra di miglioramento, anche quando il worker riesce a restituire un ripiego. Il valore `elapsedMs` misura la ricerca nel worker e va letto separatamente dal tempo necessario a presentare il video.
 
+Nella 37.0.9, una scheda in secondo piano può eseguire il rientro già richiesto quando il buffer è sotto un secondo e tre campioni consecutivi mostrano il player fermo. Il recupero richiede che la richiesta appartenga al canale corrente e che il player non sia in pausa. Il log `ad-end player reload: reason=hidden-stall` identifica questo caso.
+
 ### Laboratorio di riproduzione
 
 Con Node.js 24, FFmpeg con `libx264` e AAC nel PATH e Playwright, esegui dalla radice del repo. Playwright può essere installato anche fuori dal checkout indicando il percorso del modulo con `VAFT_LAB_PLAYWRIGHT`.
@@ -67,6 +69,8 @@ Il laboratorio intercetta tutte le richieste HTTP dei browser di prova. Usa il w
 
 Il log registra il tempo di selezione, la risoluzione decodificata durante la pausa, il tempo dal primo poll live al primo fotogramma presentato, il numero di ricariche, l'avanzamento, eventuali attese e salti all'indietro e gli intervalli nei due buffer. Il caso ottiene `passed` se la riserva è pronta entro due secondi, il rientro usa una sola ricarica, il primo fotogramma arriva entro tre secondi e audio e video coprono i sette secondi osservati senza attese o salti visibili nei timestamp. Le prove misurano il comportamento del browser sui segmenti sintetici. Il modello di banda simula i trasferimenti per risorsa e il test di continuità dei buffer non misura il sincronismo labiale. Il laboratorio può segnare `unsupported` se un browser non espone le API di misurazione o il supporto ai codec richiesti.
 
+Il caso `background` a 360p simula una scheda nascosta e lascia esaurire il buffer reale prima di attendere la ricarica. Ammette fino a 6,5 secondi per includere il tempo necessario al monitor per confermare lo stallo. Su Opera GX in modalità headless, i callback dei fotogrammi possono arrivare circa una volta al secondo. Il log conserva sia i callback sia i contatori video del browser, così la frequenza dei callback non viene scambiata per uno stallo.
+
 #### Risultati della 37.0.8 su Windows
 
 | Prova | Selezione riserva | Primo fotogramma dopo il rientro |
@@ -77,6 +81,8 @@ Il log registra il tempo di selezione, la risoluzione decodificata durante la pa
 Tutti i 24 casi hanno usato una sola ricarica e sono avanzati per almeno 6,89 s nella finestra di sette secondi. Il log riporta zero attese, stalli o salti all'indietro e la copertura di entrambi i buffer lungo la riproduzione osservata. Con rientro diretto entrambe le sessioni di controllo si sono fermate vicino al secondo 6 dopo circa 1,3 s di avanzamento, mentre il buffer video arrivava fino al secondo 19 e quello audio riprendeva al secondo 9.
 
 Lo stesso test di ingresso a 360p con la 37.0.7 ha considerato un solo profilo ed esaurito i 2,5 s prima di poter selezionare la riserva, in entrambi i formati. I test delle playlist sono 86, tutti passati. La build WebKit di Playwright su Windows ha restituito `unsupported` per il percorso H.264/AAC del laboratorio.
+
+Con la 37.0.9, Opera GX 140 e Edge hanno passato sette casi ciascuno, con entrambi i formati a 360p e 1080p, banda variabile e rientro simulato in secondo piano. Nel caso in secondo piano, Opera GX ha mostrato il primo fotogramma live dopo 4,2 secondi dal primo poll live, includendo il tempo necessario al buffer per esaurirsi e al monitor per rilevare lo stallo. I test delle playlist sono saliti a 88, tutti passati.
 
 ### Flusso di prova e rilascio
 
