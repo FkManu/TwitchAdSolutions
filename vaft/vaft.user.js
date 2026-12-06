@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Free Adv Twitch Script
 // @namespace    https://github.com/pixeltris/TwitchAdSolutions
-// @version      37.0.9
+// @version      37.0.10
 // @description  Multiple solutions for blocking Twitch ads (vaft)
 // @downloadURL  none
 // @author       https://github.com/cleanlock/VideoAdBlockForTwitch#credits
@@ -35,7 +35,7 @@
  */
 (function() {
     'use strict';
-    const vaftBuild = '37.0.9';
+    const vaftBuild = '37.0.10';
     const ourTwitchAdSolutionsVersion = 24;// Used to prevent conflicts with outdated versions of the scripts
     if (typeof window.twitchAdSolutionsVersion !== 'undefined' && window.twitchAdSolutionsVersion >= ourTwitchAdSolutionsVersion) {
         console.log("skipping vaft as there's another script active. ourVersion:" + ourTwitchAdSolutionsVersion + " activeVersion:" + window.twitchAdSolutionsVersion);
@@ -158,6 +158,7 @@
                 const newBlobStr = `
                     const vaftBuild = ${JSON.stringify(vaftBuild)};
                     const pendingFetchRequests = new Map();
+                    ${getMediaSegments.toString()}
                     ${stripAdSegments.toString()}
                     ${getVideoCodecFamily.toString()}
                     ${compareStreamQuality.toString()}
@@ -494,28 +495,42 @@
         }
         return newServerTime ? encodingsM3u8.replace(new RegExp('(SERVER-TIME=")[0-9.]+"'), `SERVER-TIME="${newServerTime}"`) : encodingsM3u8;
     }
-    function stripAdSegments(textStr, stripAllSegments, streamInfo) {
-        let hasStrippedAdSegments = false;
-        const lines = textStr.replaceAll('\r', '').split('\n');
-        const newAdUrl = 'https://twitch.tv';
-        for (let i = 0; i < lines.length; i++) {
-            let line = lines[i];
-            // Remove tracking urls which appear in the overlay UI
-            line = line
-                .replaceAll(/(X-TV-TWITCH-AD-URL=")(?:[^"]*)(")/g, `$1${newAdUrl}$2`)
-                .replaceAll(/(X-TV-TWITCH-AD-CLICK-TRACKING-URL=")(?:[^"]*)(")/g, `$1${newAdUrl}$2`);
-            if (i < lines.length - 1 && line.startsWith('#EXTINF') && (!line.includes(',live') || stripAllSegments || AllSegmentsAreAdSegments)) {
-                const segmentUrl = lines[i + 1];
-                if (!AdSegmentCache.has(segmentUrl)) {
-                    streamInfo.NumStrippedAdSegments++;
+    function getMediaSegments(playlist) {
+        const segments = [];
+        let title = null;
+        let gap = false;
+        for (const rawLine of playlist.split('\n')) {
+            const line = rawLine.trim();
+            if (line.startsWith('#EXTINF:')) {
+                const comma = line.indexOf(',');
+                title = comma < 0 ? '' : line.slice(comma + 1).trim();
+            } else if (line === '#EXT-X-GAP') {
+                gap = true;
+            } else if (line && !line.startsWith('#')) {
+                if (title !== null) {
+                    segments.push({ url: line, live: title.startsWith('live') && !gap });
                 }
-                AdSegmentCache.set(segmentUrl, Date.now());
-                hasStrippedAdSegments = true;
-            }
-            if (line.includes(AdSignifier)) {
-                hasStrippedAdSegments = true;
+                title = null;
+                gap = false;
             }
         }
+        return segments;
+    }
+    function stripAdSegments(textStr, stripAllSegments, streamInfo, segments) {
+        let hasStrippedAdSegments = textStr.includes(AdSignifier);
+        const now = Date.now();
+        for (const segment of segments) {
+            if (segment.live && !stripAllSegments) {
+                AdSegmentCache.delete(segment.url);
+                continue;
+            }
+            if (!AdSegmentCache.has(segment.url)) {
+                streamInfo.NumStrippedAdSegments++;
+            }
+            AdSegmentCache.set(segment.url, now);
+            hasStrippedAdSegments = true;
+        }
+        const lines = textStr.replaceAll('\r', '').split('\n');
         if (hasStrippedAdSegments) {
             for (let i = 0; i < lines.length; i++) {
                 // No low latency during ads (otherwise it's possible for the player to prefetch and display ad segments)
@@ -644,6 +659,7 @@
     }
     async function processM3U8(url, realFetch, streamInfo, request) {
         let textStr = request.original;
+        let keepNativePlayback = false;
         if (HasTriggeredPlayerReload) {
             HasTriggeredPlayerReload = false;
             streamInfo.LastPlayerReload = Date.now();
@@ -678,6 +694,8 @@
             }
             const currentResolution = streamInfo.Urls[url];
             const isHevc = currentResolution.Codecs.startsWith('hev') || currentResolution.Codecs.startsWith('hvc');
+            const stripHevc = Boolean(isHevc && streamInfo.ModifiedM3U8);
+            const stripAllSegments = stripHevc || AllSegmentsAreAdSegments;
             if (((isHevc && !SkipPlayerReloadOnHevc) || AlwaysReloadPlayerOnAd) && streamInfo.ModifiedM3U8 && !streamInfo.IsUsingModifiedM3U8) {
                 streamInfo.IsUsingModifiedM3U8 = true;
                 streamInfo.LastPlayerReload = Date.now();
@@ -766,7 +784,8 @@
                                     keepCleanBackup(candidate);
                                     break;
                                 }
-                                if (playerType === FallbackPlayerType || (!fallback && playerTypeIndex === BackupPlayerTypes.length - 1)) {
+                                const isFallbackProfile = playerType === FallbackPlayerType || (!fallback && playerTypeIndex === BackupPlayerTypes.length - 1);
+                                if (isFallbackProfile && (stripAllSegments || !IsAdStrippingEnabled || getMediaSegments(m3u8Text).at(-1)?.live)) {
                                     fallback = candidate;
                                 }
                                 if (isFullyCachedPlayerType) {
@@ -856,9 +875,12 @@
                 const fps = selected.variant.frameRate ? ` @ ${selected.variant.frameRate} fps` : '';
                 label = `${selected.playerType}, ${selected.variant.resolution}${fps}`;
             }
+            const segments = getMediaSegments(textStr);
+            keepNativePlayback = !selected && IsAdStrippingEnabled && !stripAllSegments && !segments.at(-1)?.live;
             const reason = backup?.variant.matchesCurrentQuality ? 'matched-quality'
                 : backup ? 'lower-quality'
-                : fallback ? 'fallback-profile' : 'no-usable-variant';
+                : fallback ? 'fallback-profile'
+                : keepNativePlayback ? 'native-playback' : 'no-usable-variant';
             const decision = `${label}, ${reason}, ${deadlineReached}`;
             if (streamInfo.ActiveBackupVariant !== decision) {
                 streamInfo.ActiveBackupVariant = decision;
@@ -874,12 +896,17 @@
                     `elapsedMs=${elapsedMs}`,
                     `deadline=${deadlineReached}`
                 ];
-                console.log(`Blocking ${adKind} (${label}) [VAFT] ${diagnostics.join(' ')}`);
+                const action = keepNativePlayback ? 'Keeping original playback during' : 'Blocking';
+                console.log(`${action} ${adKind} (${label}) [VAFT] ${diagnostics.join(' ')}`);
             }
-            // TODO: Improve hevc stripping. It should always strip when there is a codec mismatch (both ways)
-            const stripHevc = isHevc && streamInfo.ModifiedM3U8;
-            if (IsAdStrippingEnabled || stripHevc) {
-                textStr = stripAdSegments(textStr, stripHevc, streamInfo);
+            if (stripHevc || (IsAdStrippingEnabled && !keepNativePlayback && (!backup || stripAllSegments))) {
+                textStr = stripAdSegments(textStr, stripAllSegments, streamInfo, segments);
+            } else {
+                for (const segment of segments) {
+                    AdSegmentCache.delete(segment.url);
+                }
+                streamInfo.IsStrippingAdSegments = false;
+                streamInfo.NumStrippedAdSegments = 0;
             }
             streamInfo.AdPlaybackChanged ||= Boolean(selected || streamInfo.NumStrippedAdSegments || textStr !== request.original);
         } else if (streamInfo.IsShowingAd) {
@@ -913,7 +940,7 @@
             key: 'UpdateAdBlockBanner',
             channelName: streamInfo.ChannelName,
             isMidroll: streamInfo.IsMidroll,
-            hasAds: streamInfo.IsShowingAd,
+            hasAds: streamInfo.IsShowingAd && !keepNativePlayback,
             isStrippingAdSegments: streamInfo.IsStrippingAdSegments,
             numStrippedAdSegments: streamInfo.NumStrippedAdSegments
         });

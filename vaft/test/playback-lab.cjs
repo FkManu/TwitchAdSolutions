@@ -41,8 +41,8 @@ function prepareTrack(name, input) {
     return directory;
 }
 
-function mediaPlaylist(height, slots, advert = false) {
-    const entries = slots.map(slot => `#EXTINF:1,live\n${origin}/lab/video/${height}/${slot}.m4s\n`);
+function mediaPlaylist(height, slots, advert = false, segmentTitle = 'live') {
+    const entries = slots.map(slot => `#EXTINF:1,${segmentTitle}\n${origin}/lab/video/${height}/${slot}.m4s\n`);
     const start = '#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXT-X-MEDIA-SEQUENCE:' + slots[0] + '\n';
     const time = new Date(Date.UTC(2026, 0, 1, 0, 0, slots[0])).toISOString();
     return `${start}#EXT-X-PROGRAM-DATE-TIME:${time}\n${entries.join('')}${advert ? '#EXT-X-DATERANGE:ID="stitched-lab",CLASS="MIDROLL"\n' : ''}`;
@@ -57,12 +57,18 @@ function workerFixture() {
         try {
             if (data.seed) {
                 Object.assign(self.StreamInfos.fixture.BackupEncodingsM3U8Cache, data.seed);
-                self.BackupPlayerTypes = ['embed', 'popout'];
+                self.BackupPlayerTypes = data.profiles;
                 if (data.direct) self.ReloadPlayerAfterAd = false;
                 self.postMessage({ id: data.id, result: true });
                 return;
             }
             const response = await fetch(data.url);
+            if (data.binary) {
+                if (!response.ok) throw new Error(`Synthetic segment HTTP ${response.status}`);
+                const result = await response.arrayBuffer();
+                self.postMessage({ id: data.id, result }, [result]);
+                return;
+            }
             self.postMessage({ id: data.id, result: await response.text() });
         } catch (error) {
             self.postMessage({ id: data.id, error: error.message });
@@ -113,7 +119,7 @@ async function runCase(browser, engine, file, height, mode) {
         await context.addInitScript({ content: script });
         const page = await context.newPage();
         page.on('console', message => {
-            if (/^(\[VAFT\]|Finished blocking ads|Blocking (midroll )?ads|Reloading Twitch player)/.test(message.text())) messages.push(message.text());
+            if (/^(\[VAFT\]|Finished blocking ads|Blocking (midroll )?ads|Keeping original playback during|Reloading Twitch player)/.test(message.text())) messages.push(message.text());
         });
         if (engine === 'chromium' && mode === 'limited') {
             const session = await context.newCDPSession(page);
@@ -122,8 +128,9 @@ async function runCase(browser, engine, file, height, mode) {
         const current = qualities.get(height);
         const backupHeight = mode === 'limited' ? 360 : height;
         const reserve = qualities.get(backupHeight);
-        const advert = mediaPlaylist(height, [3, 4, 5], true);
-        const available = mediaPlaylist(backupHeight, [3, 4, 5]);
+        const nativePlayback = mode === 'native';
+        const advert = mediaPlaylist(height, [3, 4, 5], true, nativePlayback ? 'ad' : 'live');
+        const available = nativePlayback ? advert.replaceAll('.m4s\n', '.m4s?reserve=1\n') : mediaPlaylist(backupHeight, [3, 4, 5]);
         const liveSlots = Array.from({ length: duration - 5 }, (_, i) => i + 5);
         const live = mediaPlaylist(height, liveSlots);
         let nativePoll = 0;
@@ -162,35 +169,43 @@ async function runCase(browser, engine, file, height, mode) {
         await page.evaluate(connectWorker, `(${workerFixture.toString()})();`);
         const ask = data => bounded(page.evaluate(data => window.askVaft(data), data), 'playlist poll');
         await ask({ url: masterUrl });
-        await ask({ seed: { embed: masterPlaylist(blockedUrl, current), popout: masterPlaylist(backupUrl, reserve) }, direct: mode === 'direct' });
+        const seed = nativePlayback ? { embed: masterPlaylist(backupUrl, reserve) }
+            : { embed: masterPlaylist(blockedUrl, current), popout: masterPlaylist(backupUrl, reserve) };
+        await ask({ seed, profiles: Object.keys(seed), direct: mode === 'direct' });
         const videoBase = `/lab/video/${height}`;
         await bounded(page.evaluate(({ videoBase, codec, duration }) => window.playbackLab.prepare(videoBase, codec, duration), { videoBase, codec, duration }), 'initial playback');
         const enteredAt = performance.now();
         const selected = await ask({ url: nativeUrl });
         const selectionMs = Math.round(performance.now() - enteredAt);
-        assert.equal(selected, available);
+        assert.equal(selected, nativePlayback ? advert : available);
         const entry = await bounded(page.evaluate(text => window.playbackLab.enter(text), selected), 'ad entry playback');
-        const start = await page.evaluate(({ videoBase, codec, liveSlots, background }) => window.playbackLab.beforeEnd(videoBase, codec, liveSlots, background),
-            { videoBase, codec, liveSlots, background: mode === 'background' });
+        const start = await page.evaluate(({ videoBase, codec, liveSlots, mode }) => window.playbackLab.beforeEnd(videoBase, codec, liveSlots, mode),
+            { videoBase, codec, liveSlots, mode });
         assert.equal(await ask({ url: nativeUrl }), live);
         assert.equal(await ask({ url: nativeUrl }), live);
         const playback = await bounded(page.evaluate(mode => window.playbackLab.finish(mode), mode), 'post-ad playback');
         const firstFrameMs = playback.firstLiveFrameAt === null ? null : Math.round(playback.firstLiveFrameAt - start);
         const verdict = { engine, file, height, mode, backupHeight, selectionMs, entry, firstFrameMs, ...playback, logs: messages };
+        const coversPlayback = ([start, end]) => start <= playback.start && end >= playback.end;
+        const shownFrames = Math.max(playback.frames, playback.decodedFrames - playback.droppedFrames);
+        const continuous = playback.advancedSeconds >= playback.watchMs / 1000 - 0.45 && shownFrames >= 60 &&
+            playback.waits === 0 && playback.stalls === 0 && playback.frameRepeats === 0 &&
+            playback.audio.some(coversPlayback) && playback.video.some(coversPlayback);
         if (mode === 'direct') {
             const reproduced = playback.reloads === 0 && playback.waits > 0 && playback.advancedSeconds < playback.watchMs / 1000 - 0.5;
             log({ ...verdict, status: reproduced ? 'control' : 'failed' });
             if (!reproduced) process.exitCode = 1;
+        } else if (nativePlayback) {
+            const passed = entry.height === height && playback.height === height && playback.reloads === 0 && continuous &&
+                messages.some(line => line.includes('reason=native-playback'));
+            log({ ...verdict, status: passed ? 'passed' : 'failed' });
+            if (!passed) process.exitCode = 1;
         } else {
-            const coversPlayback = ([start, end]) => start <= playback.start && end >= playback.end;
             const maxFirstFrameMs = mode === 'background' ? 6500 : 3000;
-            const shownFrames = Math.max(playback.frames, playback.decodedFrames - playback.droppedFrames);
             const recoveryLogged = mode !== 'background' || messages.some(line => line.includes('reason=hidden-stall'));
             const passed = selectionMs < 2000 && entry.height === backupHeight && playback.reloads === 1 &&
                 recoveryLogged && firstFrameMs !== null && firstFrameMs >= 0 && firstFrameMs < maxFirstFrameMs && playback.height === height &&
-                playback.advancedSeconds >= playback.watchMs / 1000 - 0.45 && shownFrames >= 60 &&
-                playback.waits === 0 && playback.stalls === 0 && playback.frameRepeats === 0 &&
-                playback.audio.some(coversPlayback) && playback.video.some(coversPlayback);
+                continuous;
             log({ ...verdict, status: passed ? 'passed' : 'failed' });
             if (!passed) process.exitCode = 1;
         }
@@ -207,6 +222,9 @@ async function runEngine(name, engine, settings) {
     try {
         for (const file of sources) {
             for (const height of requested) await runCase(browser, name, file, height, 'matching');
+            if (requested.includes(360)) {
+                await runCase(browser, name, file, 360, 'native');
+            }
             if (requested.includes(360) && requested.includes(1080)) {
                 await runCase(browser, name, file, 1080, 'limited');
             }

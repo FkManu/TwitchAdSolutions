@@ -688,6 +688,72 @@ for (const filename of ['vaft-ublock-origin.js', 'vaft.user.js']) {
             assert.equal(result, parts);
         });
 
+        await t.test('preserves native playback if the alternate ends with ad-only media', { timeout: 1500 }, async () => {
+            const marker = '#EXT-X-DATERANGE:ID="stitched-fixture",CLASS="MIDROLL"';
+            const segment = `${origin}/native-ad.m4s`;
+            const native = `#EXTM3U\n#EXT-X-TARGETDURATION:4\n${marker}\n#EXTINF:4,ad\n${segment}\n`;
+            const reserve = `#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:0\n${marker}\n#EXTINF:4,live\nold.m4s\n#EXTINF:4,ad\nnew.m4s\n`;
+            let current = native;
+            const { worker, logs } = loadWorker(filename, async url => {
+                if (url === legacyMasterUrl) return new Response(masterPlaylist(live1080));
+                if (url === live1080.url) return new Response(current);
+                if (url === best.url) return new Response(reserve);
+                assert.equal(url, segment);
+                return new Response('native media bytes');
+            });
+            worker.BackupPlayerTypes = ['embed'];
+            const actions = [];
+            worker.postMessage = message => actions.push(message);
+            await worker.fetch(legacyMasterUrl);
+            const stream = worker.StreamInfos.fixture;
+            stream.BackupEncodingsM3U8Cache.embed = masterPlaylist(best);
+            worker.AdSegmentCache.set(segment, Date.now());
+            assert.equal(await (await worker.fetch(live1080.url)).text(), native);
+            assert.equal(await (await worker.fetch(segment)).text(), 'native media bytes');
+            assert.equal(stream.AdPlaybackChanged, false);
+            assert.equal(actions.at(-1).hasAds, false);
+            assert.ok(logs.some(line => line.includes('reason=native-playback')));
+            current = mediaPlaylist;
+            assert.equal(await (await worker.fetch(live1080.url)).text(), current);
+            assert.equal(actions.some(message => message.key === 'ReloadPlayerAfterAd'), false);
+        });
+
+        await t.test('can still use a mixed fallback when its last segment contains live media', { timeout: 1500 }, async () => {
+            const reserve = '#EXTM3U\n#EXT-X-DATERANGE:ID="stitched-fixture",CLASS="MIDROLL"\n' +
+                '#EXTINF:4,ad\n#EXT-X-BYTERANGE:500@0\nad.m4s\n#EXTINF:4,live\ncurrent.m4s\n';
+            const { worker, logs } = loadWorker(filename, async url => {
+                if (url === legacyMasterUrl) return new Response(masterPlaylist(live1080));
+                if (url === live1080.url) return new Response(adPlaylist);
+                assert.equal(url, best.url);
+                return new Response(reserve);
+            });
+            worker.postMessage = () => {};
+            worker.BackupPlayerTypes = ['embed'];
+            await worker.fetch(legacyMasterUrl);
+            worker.StreamInfos.fixture.BackupEncodingsM3U8Cache.embed = masterPlaylist(best);
+            assert.equal(await (await worker.fetch(live1080.url)).text(), reserve);
+            assert.deepEqual([...worker.AdSegmentCache.keys()], ['ad.m4s']);
+            assert.ok(logs.some(line => line.includes('reason=fallback-profile')));
+        });
+
+        await t.test('keeps the media bytes of a clean alternate with untitled segments', { timeout: 1500 }, async () => {
+            const route = `${origin}/clean.m4s`;
+            const reserve = `#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXTINF:4,\n${route}\n`;
+            const { worker } = loadWorker(filename, async url => {
+                if (url === legacyMasterUrl) return new Response(masterPlaylist(live1080));
+                if (url === live1080.url) return new Response(adPlaylist);
+                if (url === best.url) return new Response(reserve);
+                assert.equal(url, route);
+                return new Response('clean media bytes');
+            });
+            worker.postMessage = () => {};
+            worker.BackupPlayerTypes = ['embed'];
+            await worker.fetch(legacyMasterUrl);
+            worker.StreamInfos.fixture.BackupEncodingsM3U8Cache.embed = masterPlaylist(best);
+            assert.equal(await (await worker.fetch(live1080.url)).text(), reserve);
+            assert.equal(await (await worker.fetch(route)).text(), 'clean media bytes');
+        });
+
         await t.test('keeps at most two active backup profiles when all probes stall', { timeout: 1500 }, async () => {
             const requests = [];
             const { result } = await runNetworkFixture(filename, {

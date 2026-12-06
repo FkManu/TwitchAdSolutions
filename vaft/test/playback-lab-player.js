@@ -43,9 +43,7 @@
     }
 
     async function append(buffer, url) {
-        const response = await fetch(url);
-        if (!response.ok) throw new Error(`Synthetic segment HTTP ${response.status}`);
-        const data = await response.arrayBuffer();
+        const data = await window.askVaft({ url: new URL(url, location.href).href, binary: true });
         const updated = event(buffer, 'updateend');
         buffer.appendBuffer(data);
         await updated;
@@ -156,9 +154,9 @@
             await seeked;
             return entry;
         },
-        beforeEnd(videoBase, codec, liveSlots, background) {
-            endPlan = { videoBase, codec, videoSlots: liveSlots.slice(1), audioSlots: liveSlots.slice(4) };
-            if (background) {
+        beforeEnd(videoBase, codec, liveSlots, mode) {
+            endPlan = { videoBase, codec, videoSlots: liveSlots.slice(1), audioSlots: liveSlots.slice(mode === 'native' ? 1 : 4) };
+            if (mode === 'background') {
                 player.core = { state: {
                     path: `${location.origin}/api/channel/hls/fixture.m3u8`,
                     get position() { return video.currentTime; },
@@ -171,8 +169,8 @@
             return performance.now();
         },
         async finish(mode) {
-            const direct = mode === 'direct';
-            if (!direct) {
+            const keepsSource = mode === 'direct' || mode === 'native';
+            if (!keepsSource) {
                 if (mode === 'background') {
                     await pendingReload;
                 }
@@ -183,9 +181,9 @@
             const startFrames = frames;
             const startQuality = video.getVideoPlaybackQuality?.();
             const before = { ...durations };
-            const directAppend = direct && addSegments(active, endPlan.videoBase, endPlan.videoSlots, endPlan.audioSlots);
+            const directAppend = keepsSource && addSegments(active, endPlan.videoBase, endPlan.videoSlots, endPlan.audioSlots);
             const began = performance.now();
-            await Promise.all([directAppend, new Promise(resolve => setTimeout(resolve, direct ? 3100 : 7000))]);
+            await Promise.all([directAppend, new Promise(resolve => setTimeout(resolve, mode === 'direct' ? 3100 : 7000))]);
             const watchMs = Math.round(performance.now() - began);
             const end = video.currentTime;
             const presented = frames - startFrames;
