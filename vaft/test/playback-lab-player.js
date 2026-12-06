@@ -130,6 +130,7 @@
     };
 
     window.playbackLab = {
+        position: () => ({ time: video.currentTime, reloads }),
         supports: codec => 'requestVideoFrameCallback' in video && typeof MediaSource !== 'undefined' &&
             MediaSource.isTypeSupported(codec) && MediaSource.isTypeSupported('audio/mp4; codecs="mp4a.40.2"'),
         prepare(videoBase, codec, duration) {

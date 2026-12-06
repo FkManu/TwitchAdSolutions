@@ -189,11 +189,11 @@ function waitForNetworkAbort(signal) {
     });
 }
 
-async function runNetworkFixture(filename, { cache, reply, searchMs = 250, upgradeMs = 45, relay = false, hedgeMs, profiles }) {
+async function runNetworkFixture(filename, { cache, reply, searchMs = 250, upgradeMs = 45, relay = false, hedgeMs, profiles, original = adPlaylist }) {
     const messages = [];
     const { worker, warnings, logs, emitWorkerMessage } = loadWorker(filename, async (url, options) => {
         if (url === legacyMasterUrl) return new Response(masterPlaylist(live1080));
-        if (url === live1080.url) return new Response(adPlaylist);
+        if (url === live1080.url) return new Response(original);
         return reply(url, options);
     });
     worker.BackupSearchBudgetMs = searchMs;
@@ -688,6 +688,46 @@ for (const filename of ['vaft-ublock-origin.js', 'vaft.user.js']) {
             assert.equal(result, parts);
         });
 
+        for (const [direction, offset] of [['behind', 0], ['ahead', 24]]) {
+            await t.test(`chooses an aligned 360p backup instead of a 1080p window that is ${direction}`, { timeout: 1500 }, async () => {
+                const original = mediaWindow(300, 10, 'native') + '#EXT-X-DATERANGE:ID="stitched-fixture",CLASS="MIDROLL"\n';
+                const shifted = mediaWindow(300, offset, 'shifted');
+                const aligned = mediaWindow(9000, 10, 'aligned');
+                const { result, logs } = await runNetworkFixture(filename, {
+                    original,
+                    cache: { embed: best, popout: low },
+                    profiles: ['embed', 'popout'],
+                    reply: url => new Response(url === best.url ? shifted : aligned)
+                });
+                assert.equal(result, aligned);
+                assert.ok(logs.some(line => line.includes(`${direction}=1`)));
+            });
+        }
+
+        await t.test('rejects a one-segment rewind during an alternate stream even without a native clock', { timeout: 1500 }, async () => {
+            const aligned = mediaWindow(300, 10, 'first');
+            const older = mediaWindow(301, 8, 'older');
+            const ready = mediaWindow(9000, 10, 'aligned');
+            let firstProfile = aligned;
+            const { worker, logs } = loadWorker(filename, async url => {
+                if (url === legacyMasterUrl) return new Response(masterPlaylist(live1080));
+                if (url === live1080.url) return new Response(adPlaylist);
+                if (url === best.url) return new Response(firstProfile);
+                assert.equal(url, low.url);
+                return new Response(ready);
+            });
+            worker.postMessage = () => {};
+            worker.BackupPlayerTypes = ['embed', 'popout'];
+            await worker.fetch(legacyMasterUrl);
+            const cache = worker.StreamInfos.fixture.BackupEncodingsM3U8Cache;
+            cache.embed = masterPlaylist(best);
+            cache.popout = masterPlaylist(low);
+            assert.equal(await (await worker.fetch(live1080.url)).text(), aligned);
+            firstProfile = older;
+            assert.equal(await (await worker.fetch(live1080.url)).text(), ready);
+            assert.ok(logs.some(line => line.includes('timeline rejected: behind=1')));
+        });
+
         await t.test('preserves native playback if the alternate ends with ad-only media', { timeout: 1500 }, async () => {
             const marker = '#EXT-X-DATERANGE:ID="stitched-fixture",CLASS="MIDROLL"';
             const segment = `${origin}/native-ad.m4s`;
@@ -951,6 +991,44 @@ for (const filename of ['vaft-ublock-origin.js', 'vaft.user.js']) {
             assert.equal(newStream.IsShowingAd, false);
             assert.equal(newStream.LatestMediaRequest, null);
         });
+
+        for (const outcome of ['caught-up', 'hold-expired', 'clock-unavailable']) {
+            await t.test(`bounds the hold on a stale live playlist and resumes on ${outcome}`, { timeout: 1500 }, async () => {
+                let incoming = adPlaylist;
+                let now = 10000;
+                const backup = mediaWindow(9100, 10, 'backup');
+                const stale = mediaWindow(9200, 8, 'stale');
+                const { worker, logs } = loadWorker(filename, async url => {
+                    if (url === legacyMasterUrl) return new Response(masterPlaylist(live1080));
+                    if (url === live1080.url) return new Response(incoming);
+                    assert.equal(url, best.url);
+                    return new Response(backup);
+                });
+                worker.Date = class extends Date { static now() { return now; } };
+                const actions = [];
+                worker.postMessage = ({ key }) => actions.push(key);
+                worker.BackupPlayerTypes = ['embed'];
+                await worker.fetch(legacyMasterUrl);
+                worker.StreamInfos.fixture.BackupEncodingsM3U8Cache.embed = masterPlaylist(best);
+                const poll = async () => (await worker.fetch(live1080.url)).text();
+                assert.equal(await poll(), backup);
+
+                incoming = stale;
+                assert.equal(await poll(), backup);
+                now += 1850;
+                assert.equal(await poll(), backup);
+                assert.equal(actions.includes('ReloadPlayerAfterAd'), false);
+
+                if (outcome === 'caught-up') incoming = mediaWindow(4, 12, 'caught-up');
+                if (outcome === 'hold-expired') now += 150;
+                if (outcome === 'clock-unavailable') incoming = mediaPlaylist;
+                assert.equal(await poll(), incoming);
+                assert.equal(await poll(), incoming);
+                assert.equal(actions.filter(action => action === 'ReloadPlayerAfterAd').length, 1);
+                assert.equal(logs.filter(line => line.includes('action=hold reason=stale-live')).length, 1);
+                assert.ok(logs.some(line => line.includes(`action=resume reason=${outcome}`)));
+            });
+        }
 
         for (const { name, modifiedMaster, directMode, loseBackup, resume } of [
             { name: 'refreshes once when returning from a replacement playlist', resume: 'reload reason=ad-playback-changed' },

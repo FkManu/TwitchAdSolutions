@@ -33,6 +33,7 @@ Per ogni playlist master, `getStreamForResolution` considera le varianti entro r
 - `[VAFT] page hooks installed` e `hookWorkerFetch (vaft)` riportano la build nel contesto della pagina e in quello del worker del player.
 - `Blocking ads` riporta la variante selezionata, la qualità di partenza (`target` e `targetFps`), quanti profili sono stati considerati (`profiles`) e il tempo di selezione (`elapsedMs`). `reason` distingue qualità corrispondente (`matched-quality`), qualità inferiore (`lower-quality`), profilo di ripiego (`fallback-profile`) e playlist originale (`no-usable-variant`).
 - `Keeping original playback during ... reason=native-playback` indica che VAFT ha lasciato intatta la riproduzione originale. In questo caso Twitch può mostrare l'annuncio.
+- `backup timeline rejected` conta le playlist di riserva escluse perché il loro ultimo segmento è troppo indietro (`behind`) o perché la finestra comincia troppo avanti (`ahead`). `live timeline` mostra l'attesa e il motivo del rientro. Queste righe riportano solo contatori, differenze di tempo e motivi.
 - `master cache refresh` indica che VAFT ricostruisce la cache partendo dalla playlist master appena ricevuta. Il controllo usa l'URL già letto dalla playlist, compresi i parametri. Se quel controllo fallisce, il log indica il codice HTTP o il tipo di errore.
 - `original playlist returned` distingue playlist master e media e indica se il problema è avvenuto durante lettura (`read`) o elaborazione (`process`). Queste righe evitano URL, token e messaggi grezzi di eccezione.
 - Da `37.0.2`, `Finished blocking ads [VAFT] resume=direct` indica che VAFT restituisce la playlist originale e lascia al player la ripresa. Se VAFT aveva attivato una playlist master modificata, ripristina l'originale e richiede una ricarica (`resume=reload reason=modified-master`). `ReloadPlayerAfterAd` può forzare la ricarica per un test (`reason=configured-reload`). Il monitor del buffering continua a intervenire in caso di stallo.
@@ -57,6 +58,10 @@ Nella 37.0.9, una scheda in secondo piano può eseguire il rientro già richiest
 
 La 37.0.10 mantiene una riserva pulita quando è disponibile. Nel percorso standard con sostituzione dei segmenti pubblicitari, un ripiego che contiene ancora annunci richiede un ultimo segmento completo marcato come live e privo di `EXT-X-GAP`. Se manca una riserva utilizzabile e anche la playlist originale finisce con segmenti pubblicitari, VAFT lascia intatti i segmenti originali. Se il player è rimasto sul flusso originale per l'intera interruzione, Twitch gestisce il rientro direttamente.
 
+La 37.0.11 usa `EXT-X-PROGRAM-DATE-TIME` e la durata dei segmenti per confrontare finestre con orologi coerenti. I numeri di sequenza appartengono alla rispettiva playlist. Una riserva pulita a qualità inferiore può quindi battere una riserva HD troppo indietro o avanti nel tempo. La tolleranza è la durata del segmento più lungo delle due finestre più 250 ms, con un minimo di 1,5 s e un massimo di 4 s. Il worker continua a rispettare il limite di ricerca di 2,5 s. [RFC HLS](https://www.rfc-editor.org/rfc/rfc8216.html#section-6.3.2)
+
+Una volta selezionata una riserva pulita, VAFT scarta una nuova riserva della stessa variante che arretri di oltre un secondo. Al rientro, se la prima playlist live valida è indietro di oltre un secondo, il worker può restituire l'ultima riserva pulita della stessa variante per i poll ricevuti nei 2 s successivi. Appena il flusso live recupera, il worker restituisce il manifest live e chiede una ricarica. Alla scadenza, il poll successivo può riprendere anche con una finestra in ritardo. Se l'orologio è assente, discontinuo o incoerente, il worker prosegue con il rientro ordinario.
+
 ### Laboratorio di riproduzione
 
 Con Node.js 24, FFmpeg con `libx264` e AAC nel PATH e Playwright, esegui dalla radice del repo. Playwright può essere installato anche fuori dal checkout indicando il percorso del modulo con `VAFT_LAB_PLAYWRIGHT`.
@@ -75,6 +80,8 @@ Il log registra il tempo di selezione, la risoluzione decodificata durante la pa
 Il caso `background` a 360p simula una scheda nascosta e lascia esaurire il buffer reale prima di attendere la ricarica. Ammette fino a 6,5 secondi per includere il tempo necessario al monitor per confermare lo stallo. Su Opera GX in modalità headless, i callback dei fotogrammi possono arrivare circa una volta al secondo. Il log conserva sia i callback sia i contatori video del browser, così la frequenza dei callback non viene scambiata per uno stallo.
 
 Il caso `native` a 360p invia al worker due playlist contrassegnate come pubblicitarie e popolate solo da segmenti pubblicitari. Il worker deve restituire la playlist originale e i byte dei segmenti devono attraversare gli stessi hook usati per le playlist. Il player deve continuare a riprodurre alla stessa risoluzione e tornare alla live senza ricarica.
+
+Il caso `timeline` propone una riserva 1080p indietro di tre secondi e una riserva 360p allineata. Al rientro, la playlist live esce prima due volte con una finestra indietro di due secondi. Il test richiede che il video continui ad avanzare senza ricariche durante l'attesa e che il player torni a 1080p con una sola ricarica dopo l'arrivo della finestra aggiornata. Con `VAFT_LAB_MODES=timeline` e `VAFT_LAB_QUALITIES=360,1080` puoi eseguire questo caso da solo.
 
 #### Risultati della 37.0.8 su Windows
 

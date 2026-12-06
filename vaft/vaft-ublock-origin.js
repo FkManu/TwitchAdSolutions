@@ -25,7 +25,7 @@ twitch-videoad.js text/javascript
 (function() {
     if ( /(^|\.)twitch\.tv$/.test(document.location.hostname) === false ) { return; }
     'use strict';
-    const vaftBuild = '37.0.10';
+    const vaftBuild = '37.0.11';
     const ourTwitchAdSolutionsVersion = 24;// Used to prevent conflicts with outdated versions of the scripts
     if (typeof window.twitchAdSolutionsVersion !== 'undefined' && window.twitchAdSolutionsVersion >= ourTwitchAdSolutionsVersion) {
         console.log("skipping vaft as there's another script active. ourVersion:" + ourTwitchAdSolutionsVersion + " activeVersion:" + window.twitchAdSolutionsVersion);
@@ -46,6 +46,8 @@ twitch-videoad.js text/javascript
         scope.BackupSearchBudgetMs = 2500;
         scope.BackupUpgradeBudgetMs = 350;
         scope.BackupProfileHedgeDelayMs = 450;
+        scope.AdTimelineRewindToleranceMs = 1000;
+        scope.AdReturnHoldBudgetMs = 2000;
         scope.ForceAccessTokenPlayerType = 'popout';
         scope.SkipPlayerReloadOnHevc = false;// If true this will skip player reload on streams which have 2k/4k quality (if you enable this and you use the 2k/4k quality setting you'll get error #4000 / #3000 / spinning wheel on chrome based browsers)
         scope.AlwaysReloadPlayerOnAd = false;// Always pause/play when entering/leaving ads
@@ -155,6 +157,7 @@ twitch-videoad.js text/javascript
                     ${getStreamForResolution.toString()}
                     ${isPlayableLivePlaylist.toString()}
                     ${getAdResumeWindow.toString()}
+                    ${getAdWindowSkew.toString()}
                     ${processM3U8.toString()}
                     ${hookWorkerFetch.toString()}
                     ${declareOptions.toString()}
@@ -405,6 +408,8 @@ twitch-videoad.js text/javascript
                                 MediaRequestSequence: 0,
                                 LatestMediaRequest: null,
                                 LastBackupWindow: null,
+                                LastCleanBackup: null,
+                                AdReturnHoldStartedAt: null,
                                 IsMidroll: false,
                                 IsStrippingAdSegments: false,
                                 NumStrippedAdSegments: 0
@@ -606,6 +611,7 @@ twitch-videoad.js text/javascript
         const sequence = Number(playlist.match(/^#EXT-X-MEDIA-SEQUENCE:(\d+)\s*$/m)?.[1]);
         const unknown = { sequence: Number.isSafeInteger(sequence) ? sequence : null, startMs: null, endMs: null };
         let durationMs = 0;
+        let largestSegmentMs = 0;
         let startMs = null;
         let segmentDurationMs = null;
         let programTimeMs = null;
@@ -639,13 +645,24 @@ twitch-videoad.js text/javascript
                     startMs ??= anchoredStartMs;
                 }
                 durationMs += segmentDurationMs;
+                largestSegmentMs = Math.max(largestSegmentMs, segmentDurationMs);
                 segmentDurationMs = null;
                 programTimeMs = null;
             }
         }
         return startMs === null || segmentDurationMs !== null
             ? unknown
-            : { ...unknown, startMs, endMs: startMs + durationMs };
+            : { ...unknown, startMs, endMs: startMs + durationMs, largestSegmentMs };
+    }
+    function getAdWindowSkew(reference, candidate) {
+        if (reference?.endMs == null || candidate?.endMs == null) {
+            return null;
+        }
+        return {
+            behindMs: Math.round(reference.endMs - candidate.endMs),
+            aheadGapMs: Math.round(candidate.startMs - reference.endMs),
+            toleranceMs: Math.min(4000, Math.max(1500, Math.round(Math.max(reference.largestSegmentMs, candidate.largestSegmentMs) + 250)))
+        };
     }
     async function processM3U8(url, realFetch, streamInfo, request) {
         let textStr = request.original;
@@ -696,6 +713,10 @@ twitch-videoad.js text/javascript
             let backup = null;
             let fallback = null;
             let profilesTried = 0;
+            let behindWindows = 0;
+            let aheadWindows = 0;
+            let timedOriginal;
+            let originalWindow;
             const minPreferredBackupPixels = 1280 * 720;
             const searchController = new AbortController();
             request.searchController = searchController;
@@ -724,8 +745,26 @@ twitch-videoad.js text/javascript
                 if (response?.status !== 200 || requestSignal.aborted) {
                     return null;
                 }
-                const playlist = await response.text();
-                return !requestSignal.aborted && isPlayableLivePlaylist(playlist) ? playlist : null;
+                const text = await response.text();
+                if (requestSignal.aborted || !isPlayableLivePlaylist(text)) {
+                    return null;
+                }
+                if (timedOriginal !== request.original) {
+                    timedOriginal = request.original;
+                    originalWindow = getAdResumeWindow(timedOriginal);
+                }
+                const window = getAdResumeWindow(text);
+                const vsOriginal = getAdWindowSkew(originalWindow, window);
+                const vsPrevious = getAdWindowSkew(streamInfo.LastCleanBackup?.url === url ? streamInfo.LastBackupWindow : null, window);
+                if (vsOriginal?.behindMs > vsOriginal?.toleranceMs || vsPrevious?.behindMs > AdTimelineRewindToleranceMs) {
+                    behindWindows++;
+                    return null;
+                }
+                if (vsOriginal?.aheadGapMs > vsOriginal?.toleranceMs) {
+                    aheadWindows++;
+                    return null;
+                }
+                return { text, window };
             }
             // During reloads, try each player type once before retrying on the next playlist request.
             const attemptsPerPlayer = streamInfo.LastPlayerReload > Date.now() - PlayerReloadMinimalRequestsTime ? 1 : 2;
@@ -767,15 +806,15 @@ twitch-videoad.js text/javascript
                             if (variant && backup && compareStreamQuality(variant, backup.variant) <= 0) {
                                 break;
                             }
-                            const m3u8Text = await readBackupPlaylist(variant, signal);
-                            if (m3u8Text) {
-                                const candidate = { playerType, variant, text: m3u8Text };
-                                if (!m3u8Text.includes(AdSignifier) && (SimulatedAdsDepth == 0 || playerTypeIndex >= SimulatedAdsDepth - 1)) {
+                            const media = await readBackupPlaylist(variant, signal);
+                            if (media) {
+                                const candidate = { playerType, variant, ...media };
+                                if (!media.text.includes(AdSignifier) && (SimulatedAdsDepth == 0 || playerTypeIndex >= SimulatedAdsDepth - 1)) {
                                     keepCleanBackup(candidate);
                                     break;
                                 }
                                 const isFallbackProfile = playerType === FallbackPlayerType || (!fallback && playerTypeIndex === BackupPlayerTypes.length - 1);
-                                if (isFallbackProfile && (stripAllSegments || !IsAdStrippingEnabled || getMediaSegments(m3u8Text).at(-1)?.live)) {
+                                if (isFallbackProfile && (stripAllSegments || !IsAdStrippingEnabled || getMediaSegments(media.text).at(-1)?.live)) {
                                     fallback = candidate;
                                 }
                                 if (isFullyCachedPlayerType) {
@@ -822,9 +861,9 @@ twitch-videoad.js text/javascript
                     signal.addEventListener('abort', abortProbe, { once: true });
                     profilesTried++;
                     try {
-                        const text = await readBackupPlaylist(preferredVariant, probe.signal);
-                        if (text && !text.includes(AdSignifier)) {
-                            keepCleanBackup({ playerType: preferred, variant: preferredVariant, text });
+                        const media = await readBackupPlaylist(preferredVariant, probe.signal);
+                        if (media && !media.text.includes(AdSignifier)) {
+                            keepCleanBackup({ playerType: preferred, variant: preferredVariant, ...media });
                         }
                     } catch (err) {} finally {
                         signal.removeEventListener('abort', abortProbe);
@@ -858,7 +897,8 @@ twitch-videoad.js text/javascript
             textStr = request.original;
             const selected = backup ?? fallback;
             streamInfo.PreferredBackupProfile = backup?.variant.pixels >= minPreferredBackupPixels ? backup.playerType : null;
-            streamInfo.LastBackupWindow = selected ? getAdResumeWindow(selected.text) : null;
+            streamInfo.LastBackupWindow = selected?.window ?? null;
+            streamInfo.LastCleanBackup = backup && !stripAllSegments ? { url, text: backup.text } : null;
             let label = 'original';
             if (selected) {
                 textStr = selected.text;
@@ -871,7 +911,7 @@ twitch-videoad.js text/javascript
                 : backup ? 'lower-quality'
                 : fallback ? 'fallback-profile'
                 : keepNativePlayback ? 'native-playback' : 'no-usable-variant';
-            const decision = `${label}, ${reason}, ${deadlineReached}`;
+            const decision = `${label}, ${reason}, ${deadlineReached}, ${behindWindows}, ${aheadWindows}`;
             if (streamInfo.ActiveBackupVariant !== decision) {
                 streamInfo.ActiveBackupVariant = decision;
                 const targetResolution = /^\d+x\d+$/.test(currentResolution.Resolution) ? currentResolution.Resolution : 'unknown';
@@ -888,6 +928,9 @@ twitch-videoad.js text/javascript
                 ];
                 const action = keepNativePlayback ? 'Keeping original playback during' : 'Blocking';
                 console.log(`${action} ${adKind} (${label}) [VAFT] ${diagnostics.join(' ')}`);
+                if (behindWindows || aheadWindows) {
+                    console.log(`[VAFT] backup timeline rejected: behind=${behindWindows} ahead=${aheadWindows}`);
+                }
             }
             if (stripHevc || (IsAdStrippingEnabled && !keepNativePlayback && (!backup || stripAllSegments))) {
                 textStr = stripAdSegments(textStr, stripAllSegments, streamInfo, segments);
@@ -900,9 +943,26 @@ twitch-videoad.js text/javascript
             }
             streamInfo.AdPlaybackChanged ||= Boolean(selected || streamInfo.NumStrippedAdSegments || textStr !== request.original);
         } else if (streamInfo.IsShowingAd) {
+            const backupWindow = streamInfo.LastBackupWindow;
+            const liveWindow = backupWindow && getAdResumeWindow(textStr);
+            const skew = getAdWindowSkew(backupWindow, liveWindow);
+            const cleanBackup = streamInfo.LastCleanBackup;
+            if (cleanBackup?.url === url && skew?.behindMs > AdTimelineRewindToleranceMs) {
+                const now = Date.now();
+                if (streamInfo.AdReturnHoldStartedAt === null) {
+                    streamInfo.AdReturnHoldStartedAt = now;
+                    console.log(`[VAFT] live timeline: action=hold reason=stale-live behindMs=${skew.behindMs}`);
+                }
+                if (now - streamInfo.AdReturnHoldStartedAt < AdReturnHoldBudgetMs) {
+                    return cleanBackup.text;
+                }
+                console.log(`[VAFT] live timeline: action=resume reason=hold-expired behindMs=${skew.behindMs}`);
+            } else if (streamInfo.AdReturnHoldStartedAt !== null) {
+                const reason = !skew ? 'clock-unavailable' : cleanBackup?.url !== url ? 'rendition-changed' : 'caught-up';
+                console.log(`[VAFT] live timeline: action=resume reason=${reason}`);
+            }
             const reloadReason = streamInfo.IsUsingModifiedM3U8 ? 'modified-master'
                 : ReloadPlayerAfterAd && streamInfo.AdPlaybackChanged ? 'ad-playback-changed' : null;
-            const backupWindow = streamInfo.LastBackupWindow;
             streamInfo.IsShowingAd = false;
             streamInfo.IsStrippingAdSegments = false;
             streamInfo.NumStrippedAdSegments = 0;
@@ -910,11 +970,12 @@ twitch-videoad.js text/javascript
             streamInfo.PreferredBackupProfile = null;
             streamInfo.AdPlaybackChanged = false;
             streamInfo.LastBackupWindow = null;
+            streamInfo.LastCleanBackup = null;
+            streamInfo.AdReturnHoldStartedAt = null;
             streamInfo.IsUsingModifiedM3U8 = false;
             const resume = reloadReason ? `reload reason=${reloadReason}` : 'direct';
             console.log(`Finished blocking ads [VAFT] resume=${resume}`);
             if (backupWindow) {
-                const liveWindow = getAdResumeWindow(textStr);
                 const hasClock = backupWindow.startMs !== null && liveWindow.startMs !== null;
                 const overlapMs = hasClock ? Math.max(0, Math.round(Math.min(backupWindow.endMs, liveWindow.endMs) - Math.max(backupWindow.startMs, liveWindow.startMs))) : 'unknown';
                 const edgeDeltaMs = hasClock ? Math.round(liveWindow.endMs - backupWindow.endMs) : 'unknown';

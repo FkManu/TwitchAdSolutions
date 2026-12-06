@@ -16,6 +16,7 @@ const qualities = new Map([
 const output = resolve(process.env.VAFT_LAB_OUTPUT || join(tmpdir(), 'vaft-playback-lab'));
 const requested = (process.env.VAFT_LAB_QUALITIES || '160,360,480,720,1080').split(',').map(Number);
 const enabled = new Set((process.env.VAFT_LAB_ENGINES || 'chromium,firefox,webkit').split(','));
+const modes = new Set((process.env.VAFT_LAB_MODES || 'matching,native,limited,timeline,background,direct').split(','));
 const ffmpeg = process.env.VAFT_LAB_FFMPEG || 'ffmpeg';
 const sources = ['vaft-ublock-origin.js', 'vaft.user.js'];
 const origin = 'https://www.twitch.tv';
@@ -108,6 +109,7 @@ function log(row) {
 }
 
 async function runCase(browser, engine, file, height, mode) {
+    if (!modes.has(mode)) return;
     const context = await browser.newContext({ serviceWorkers: 'block' });
     const messages = [];
     try {
@@ -126,21 +128,29 @@ async function runCase(browser, engine, file, height, mode) {
             await session.send('Emulation.setCPUThrottlingRate', { rate: 4 });
         }
         const current = qualities.get(height);
-        const backupHeight = mode === 'limited' ? 360 : height;
+        const staleTimeline = mode === 'timeline';
+        const backupHeight = mode === 'limited' || staleTimeline ? 360 : height;
         const reserve = qualities.get(backupHeight);
         const nativePlayback = mode === 'native';
         const advert = mediaPlaylist(height, [3, 4, 5], true, nativePlayback ? 'ad' : 'live');
         const available = nativePlayback ? advert.replaceAll('.m4s\n', '.m4s?reserve=1\n') : mediaPlaylist(backupHeight, [3, 4, 5]);
         const liveSlots = Array.from({ length: duration - 5 }, (_, i) => i + 5);
         const live = mediaPlaylist(height, liveSlots);
+        const staleLive = mediaPlaylist(height, [0, 1, 2]);
+        const staleReturn = mediaPlaylist(height, [0, 1, 2, 3]);
         let nativePoll = 0;
         let assetRequest = 0;
         await context.route(/^https?:\/\//, async route => {
             const url = route.request().url();
             if (url === pageUrl) return route.fulfill({ contentType: 'text/html', body: '<!doctype html><div id="root"></div><video muted playsinline></video>' });
             if (url === masterUrl) return route.fulfill({ body: masterPlaylist(nativeUrl, current) });
-            if (url === nativeUrl) return route.fulfill({ body: nativePoll++ === 0 ? advert : live });
+            if (url === nativeUrl) {
+                const poll = nativePoll++;
+                if (poll === 0) return route.fulfill({ body: advert });
+                return route.fulfill({ body: staleTimeline && poll < 3 ? staleReturn : live });
+            }
             if (url === blockedUrl) {
+                if (staleTimeline) return route.fulfill({ body: staleLive });
                 await delay(3200);
                 return route.abort('timedout').catch(() => {});
             }
@@ -181,11 +191,21 @@ async function runCase(browser, engine, file, height, mode) {
         const entry = await bounded(page.evaluate(text => window.playbackLab.enter(text), selected), 'ad entry playback');
         const start = await page.evaluate(({ videoBase, codec, liveSlots, mode }) => window.playbackLab.beforeEnd(videoBase, codec, liveSlots, mode),
             { videoBase, codec, liveSlots, mode });
+        let held = null;
+        if (staleTimeline) {
+            const beforeHold = await page.evaluate(() => window.playbackLab.position());
+            assert.equal(await ask({ url: nativeUrl }), available);
+            await delay(350);
+            assert.equal(await ask({ url: nativeUrl }), available);
+            held = await page.evaluate(() => window.playbackLab.position());
+            assert.equal(held.reloads, 0);
+            assert.ok(held.time > beforeHold.time + 0.1);
+        }
         assert.equal(await ask({ url: nativeUrl }), live);
         assert.equal(await ask({ url: nativeUrl }), live);
         const playback = await bounded(page.evaluate(mode => window.playbackLab.finish(mode), mode), 'post-ad playback');
         const firstFrameMs = playback.firstLiveFrameAt === null ? null : Math.round(playback.firstLiveFrameAt - start);
-        const verdict = { engine, file, height, mode, backupHeight, selectionMs, entry, firstFrameMs, ...playback, logs: messages };
+        const verdict = { engine, file, height, mode, backupHeight, selectionMs, entry, held, firstFrameMs, ...playback, logs: messages };
         const coversPlayback = ([start, end]) => start <= playback.start && end >= playback.end;
         const shownFrames = Math.max(playback.frames, playback.decodedFrames - playback.droppedFrames);
         const continuous = playback.advancedSeconds >= playback.watchMs / 1000 - 0.45 && shownFrames >= 60 &&
@@ -202,9 +222,14 @@ async function runCase(browser, engine, file, height, mode) {
             if (!passed) process.exitCode = 1;
         } else {
             const maxFirstFrameMs = mode === 'background' ? 6500 : 3000;
-            const recoveryLogged = mode !== 'background' || messages.some(line => line.includes('reason=hidden-stall'));
+            const recoveredInBackground = mode !== 'background' || messages.some(line => line.includes('reason=hidden-stall'));
+            const alignedTimeline = !staleTimeline || (
+                messages.some(line => line.includes('backup timeline rejected: behind=1')) &&
+                messages.some(line => line.includes('action=hold reason=stale-live')) &&
+                messages.some(line => line.includes('action=resume reason=caught-up'))
+            );
             const passed = selectionMs < 2000 && entry.height === backupHeight && playback.reloads === 1 &&
-                recoveryLogged && firstFrameMs !== null && firstFrameMs >= 0 && firstFrameMs < maxFirstFrameMs && playback.height === height &&
+                recoveredInBackground && alignedTimeline && firstFrameMs !== null && firstFrameMs >= 0 && firstFrameMs < maxFirstFrameMs && playback.height === height &&
                 continuous;
             log({ ...verdict, status: passed ? 'passed' : 'failed' });
             if (!passed) process.exitCode = 1;
@@ -227,6 +252,7 @@ async function runEngine(name, engine, settings) {
             }
             if (requested.includes(360) && requested.includes(1080)) {
                 await runCase(browser, name, file, 1080, 'limited');
+                await runCase(browser, name, file, 1080, 'timeline');
             }
         }
         if (requested.includes(360)) {
