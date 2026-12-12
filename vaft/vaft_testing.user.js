@@ -1,10 +1,10 @@
 // ==UserScript==
-// @name         TwitchAdSolutions (vaft-testing)
-// @namespace    https://github.com/ryanbr/TwitchAdSolutions
-// @version      715.0.97
+// @name         TwitchAdSolutions (VAFT testing FkManu preview)
+// @namespace    https://github.com/FkManu/TwitchAdSolutions
+// @version      715.0.97.1
 // @description  Multiple solutions for blocking Twitch ads (vaft testing variant)
-// @updateURL    https://github.com/ryanbr/TwitchAdSolutions/raw/master/vaft/vaft_testing.user.js
-// @downloadURL  https://github.com/ryanbr/TwitchAdSolutions/raw/master/vaft/vaft_testing.user.js
+// @updateURL    none
+// @downloadURL    none
 // @author       https://github.com/cleanlock/VideoAdBlockForTwitch#credits
 // @match        *://*.twitch.tv/*
 // @run-at       document-start
@@ -49,7 +49,7 @@
     }
     'use strict';
     const ourTwitchAdSolutionsVersion = 812;// Used to prevent conflicts with outdated versions of the scripts
-    console.log('[AD DEBUG] TwitchAdSolutions vaft-testing v' + ourTwitchAdSolutionsVersion + ' loading');
+    console.log('[AD DEBUG] TwitchAdSolutions vaft-testing [FkManu 715.0.97.1] v' + ourTwitchAdSolutionsVersion + ' loading');
     console.log('[AD DEBUG] Browser: ' + describeBrowserForLog(navigator.userAgent, !!navigator.brave, typeof GM_info !== 'undefined' ? GM_info : null));
     if (typeof window.twitchAdSolutionsVersion !== 'undefined' && window.twitchAdSolutionsVersion >= ourTwitchAdSolutionsVersion) {
         console.log('[AD DEBUG] CONFLICT: vaft-testing v' + ourTwitchAdSolutionsVersion + ' skipped — another script already active (v' + window.twitchAdSolutionsVersion + '). Remove duplicate scripts.');
@@ -224,6 +224,7 @@
             LoggedEarlyReloadSkipThisBreak: false,
             EarlyReleasedSources: new Set(),// EarlyAdRelease: playlists ('main' or a backup type) released this break; a released one stays released
             EarlyReleaseCarryOver: false,// EarlyAdRelease: the main playlist was released this break, so keep releasing it after the break until Twitch drops the held block itself
+            ResumeBackupType: null,
             FailedBackupPlayerTypes: new Map(),// Map<playerType, timestamp> — failures expire after 15s for retry
             BreakTokenFetches: 0,// fresh backup access tokens fetched this break, each a new viewer session (the end-of-break summary)
             BreakCommitNotes: new Set(),// commit-reason and clean-again lines already logged this break (noteBackupCommit)
@@ -2331,7 +2332,7 @@
         return fallbackClosestUrl;
     }
     // Core ad-blocking logic: detect ads in m3u8, fetch backup streams, strip ad segments
-    async function processM3U8(url, textStr, realFetch) {
+    async function processM3U8(url, textStr, networkFetch) {
         const streamInfo = StreamInfosByUrl[url];
         if (!streamInfo) {
             return textStr;
@@ -2416,6 +2417,7 @@
             if (!streamInfo.IsShowingAd) {
                 streamInfo.IsShowingAd = true;
                 streamInfo.AdBreakStartedAt = Date.now();
+                streamInfo.ResumeBackupType = null;
                 const podLengthMatch = textStr.match(/X-TV-TWITCH-AD-POD-LENGTH="(\d+)"/);
                 const podLength = podLengthMatch ? parseInt(podLengthMatch[1], 10) : 1;
                 // Reset early-reload state for new ad break; allow up to one early reload per ad in pod
@@ -2701,6 +2703,22 @@
                 return textStr;
             }
             const backupSearchStart = Date.now();
+            const backupSearchEnd = backupSearchStart + 2100;
+            const requestTime = () => Math.min(1100, Math.max(1, backupSearchEnd - Date.now()));
+            // The outer timeout must include reading the body. Some responses stop after headers.
+            const realFetch = async (target, options) => {
+                const response = await networkFetch(target, options);
+                if (response.status !== 200) return response;
+                const body = await response.text();
+                return { status: 200, text: async () => body };
+            };
+            const mainSeq = Number.parseInt((textStr.match(/#EXT-X-MEDIA-SEQUENCE:(\d+)/) || [])[1], 10);
+            const mainEnd = mainSeq + (textStr.match(/^#EXTINF:/gm) || []).length;
+            const sequenceMismatch = text => {
+                const seq = Number.parseInt((text.match(/#EXT-X-MEDIA-SEQUENCE:(\d+)/) || [])[1], 10);
+                return seq < mainSeq - 10 || seq + (text.match(/^#EXTINF:/gm) || []).length > mainEnd + 10;
+            };
+            let rejectedNumbering = null;
             const backupVariantByType = {};// diag: the variant each backup type offered this search, for the commit log
             let backupColdTokenFetches = 0;// diag: cold-cache token round-trips this backup search (0 = warm — encodings cache hit)
             let backupPlayerType = null;
@@ -2888,8 +2906,18 @@
             // Set only on AVC streams, so isEnhanced needs no test here.
             const holdingMain = streamInfo.MainHeldForAdsAt > 0;
             if (holdingMain) { playerTypesToTry.length = 0; }
+            const resumeIndex = playerTypesToTry.indexOf(streamInfo.ResumeBackupType);
+            if (resumeIndex > 0 && !holdingLastResort) {
+                playerTypesToTry.push(...playerTypesToTry.splice(0, resumeIndex));
+            }
+            streamInfo.ResumeBackupType = null;
             let freezeSwitch = null;// a clean type found during a freeze, reported once the commit is final
             for (let playerTypeIndex = 0; !backupM3u8 && playerTypeIndex < playerTypesToTry.length; playerTypeIndex++) {
+                if (backupSearchEnd - Date.now() < 150) {
+                    console.log('[AD DEBUG] Backup search paused at poll deadline, next type ' + playerTypesToTry[playerTypeIndex]);
+                    streamInfo.ResumeBackupType = playerTypesToTry[playerTypeIndex];
+                    break;
+                }
                 const playerType = playerTypesToTry[playerTypeIndex];
                 const realPlayerType = playerType.replace('-CACHED', '');
                 const failedAt = streamInfo.FailedBackupPlayerTypes.get(realPlayerType);
@@ -2903,6 +2931,7 @@
                 const isFullyCachedPlayerType = playerType != realPlayerType;
                 for (let i = 0; i < 2; i++) {
                     // This caches the m3u8 if it doesn't have ads. If the already existing cache has ads it fetches a new version (second loop)
+                    if (i > 0 && backupSearchEnd - Date.now() < 150) break;
                     let isFreshM3u8 = false;
                     let encodingsM3u8 = streamInfo.BackupEncodingsM3U8Cache[playerType];
                     if (!encodingsM3u8) {
@@ -2910,7 +2939,7 @@
                         backupColdTokenFetches++;
                         streamInfo.BreakTokenFetches++;
                         try {
-                            const accessTokenResponse = await getAccessToken(streamInfo.ChannelName, realPlayerType);
+                            const accessTokenResponse = await getAccessToken(streamInfo.ChannelName, realPlayerType, requestTime());
                             if (accessTokenResponse.status === 200) {
                                 const accessToken = await accessTokenResponse.json();
                                 // Twitch returns streamPlaybackAccessToken in two observed shapes:
@@ -2940,7 +2969,7 @@
                                 if (usherCandidate.hasPlatformSuffix) {
                                     urlInfo.searchParams.set('player_type', usherCandidate.playerType);
                                 }
-                                const encodingsM3u8Response = await fetchWithTimeout(realFetch, urlInfo.href, 8000, 'Usher backup fetch (' + realPlayerType + ')');
+                                const encodingsM3u8Response = await fetchWithTimeout(realFetch, urlInfo.href, requestTime(), 'Usher backup fetch (' + realPlayerType + ')');
                                 if (encodingsM3u8Response.status === 200) {
                                     encodingsM3u8 = streamInfo.BackupEncodingsM3U8Cache[playerType] = await encodingsM3u8Response.text();
                                     streamInfo.ConsecutiveTokenFetchFailures = 0;
@@ -2976,7 +3005,7 @@
                             const streamM3u8Url = getStreamUrlForResolution(encodingsM3u8, currentResolution, streamInfo, isEnhanced && !!streamInfo.ModifiedM3U8 && (streamInfo.IsUsingModifiedM3U8 || deferEnhancedReload));
                             backupVariantByType[playerType] = describeVariant(encodingsM3u8, streamM3u8Url);
                             if (deferEnhancedReload) { sameCodecByType[playerType] = isSameCodecVariant(currentResolution, encodingsM3u8, streamM3u8Url); }
-                            const streamM3u8Response = await fetchWithTimeout(realFetch, streamM3u8Url, 8000, 'Backup variant fetch (' + playerType + ')');
+                            const streamM3u8Response = await fetchWithTimeout(realFetch, streamM3u8Url, requestTime(), 'Backup variant fetch (' + playerType + ')');
                             if (streamM3u8Response.status == 200) {
                                 const m3u8Text = absolutizePlaylistUris(await streamM3u8Response.text(), streamM3u8Url);
                                 if (m3u8Text) {
@@ -2998,6 +3027,17 @@
                                     if (!backupHasAds && !backupUsable && !streamInfo.BreakCommitNotes.has('behind:' + playerType)) {
                                         streamInfo.BreakCommitNotes.add('behind:' + playerType);
                                         console.log('[AD DEBUG] Backup stream (' + playerType + ') has no ad but runs ' + (backupBehindMs / 1000).toFixed(1) + 's behind main — trying the next type');
+                                    }
+                                    // Check the same numbering limits as the final commit guard BEFORE stopping the search.
+                                    if (!backupHasAds && !isEnhanced && IsAdStrippingEnabled && sequenceMismatch(m3u8Text)) {
+                                        if (!streamInfo.BreakCommitNotes.has('sequence:' + playerType)) {
+                                            streamInfo.BreakCommitNotes.add('sequence:' + playerType);
+                                            console.log('[AD DEBUG] Backup sequence mismatch (' + playerType + '), checking other sources');
+                                        }
+                                        rejectedNumbering = { playerType, text: m3u8Text };
+                                        streamInfo.FailedBackupPlayerTypes.set(realPlayerType, Date.now());
+                                        streamInfo.BackupEncodingsM3U8Cache[playerType] = null;
+                                        break;
                                     }
                                     if (playerType == FallbackPlayerType) {
                                         fallbackM3u8 = m3u8Text;
@@ -3075,6 +3115,10 @@
                             }
                         } catch (err) {
                             console.log('[AD DEBUG] Backup stream error for ' + playerType + ': ' + err.message);
+                            if (err.name === 'AbortError' || Date.now() >= backupSearchEnd) {
+                                streamInfo.FailedBackupPlayerTypes.set(realPlayerType, Date.now());
+                                break;
+                            }
                         }
                     }
                     streamInfo.BackupEncodingsM3U8Cache[playerType] = null;
@@ -3103,7 +3147,7 @@
                     .sort((a, b) => ((b[1].cleanEdge > 0) - (a[1].cleanEdge > 0)) || (a[1].lookedAt - b[1].lookedAt)).slice(0, 4);
                 const heldLooks = await Promise.all(heldCandidates.map(async (entry) => {
                     try {
-                        const heldResponse = await fetchWithTimeout(realFetch, entry[1].url, 3000, 'Held session recheck (' + entry[0] + ')');
+                        const heldResponse = await fetchWithTimeout(realFetch, entry[1].url, 900, 'Held session recheck (' + entry[0] + ')');
                         if (heldResponse.status !== 200) { return { type: entry[0], session: entry[1], text: '' }; }
                         return { type: entry[0], session: entry[1], text: absolutizePlaylistUris(await heldResponse.text(), entry[1].url) };
                     } catch {
@@ -3182,6 +3226,12 @@
             // against main at 213 left the player paused 42s until a reload. Then main is kept and its own ad
             // blanked, so the numbering never jumps and the early release continues into live. Not on HEVC/AV1,
             // where a blanked segment is error 4000. Backups that share main's numbering (within 10 either way) and are dated within 20s of it are never affected.
+            // If every candidate failed, let the original guard hold main. Never hold for
+            // 20 seconds while the next poll still has untried sources.
+            if (!backupM3u8 && rejectedNumbering && !streamInfo.ResumeBackupType) {
+                backupM3u8 = rejectedNumbering.text;
+                backupPlayerType = rejectedNumbering.playerType;
+            }
             if (backupM3u8 && streamInfo.IsShowingAd && !isEnhanced && IsAdStrippingEnabled) {
                 const mainSeqNow = parseInt((textStr.match(/#EXT-X-MEDIA-SEQUENCE:(\d+)/) || [])[1], 10);
                 const backupSeqNow = parseInt((backupM3u8.match(/#EXT-X-MEDIA-SEQUENCE:(\d+)/) || [])[1], 10);
@@ -3324,7 +3374,7 @@
                 }
             } else if (backupM3u8 && !streamInfo.IsShowingAd) {
                 console.log('[AD DEBUG] Discarded stale backup commit (' + backupPlayerType + ', ' + (Date.now() - backupSearchStart) + 'ms) — break ended during search');
-            } else {
+            } else if (!streamInfo.ResumeBackupType) {
                 if (!(streamInfo.MainHeldForAdsAt > 0)) { console.log('[AD DEBUG] No ad-free backup stream found — ads may leak. Tried: ' + playerTypesToTry.join(', ')); }
             }
             // TODO: strip should also fire on a backup/current codec mismatch (both ways) —
@@ -3405,7 +3455,7 @@
                     console.log('[AD DEBUG] Early reload skipped — the player was reloaded ' + ((Date.now() - streamInfo.LastPlayerReload) / 1000).toFixed(1) + 's ago, so this all-stripped poll is that reload settling (on HEVC/AV1, the codec swap), not a freeze');
                 }
             }
-            if (!reloadJustSent && !allBackupsAdLaden && EarlyReloadPollThreshold > 0 && (streamInfo.ConsecutiveAllStrippedPolls || 0) >= effectiveThreshold && !streamInfo.EarlyReloadTriggered && (streamInfo.EarlyReloadCount || 0) < maxEarlyReloads) {
+            if (!reloadJustSent && !allBackupsAdLaden && EarlyReloadPollThreshold > 0 && !streamInfo.ResumeBackupType && (streamInfo.ConsecutiveAllStrippedPolls || 0) >= effectiveThreshold && !streamInfo.EarlyReloadTriggered && (streamInfo.EarlyReloadCount || 0) < maxEarlyReloads) {
                 streamInfo.EarlyReloadTriggered = true;
                 streamInfo.EarlyReloadAwaitingResult = true;
                 streamInfo.EarlyReloadCount = (streamInfo.EarlyReloadCount || 0) + 1;
@@ -3782,7 +3832,7 @@
         }
         return { playerType: playerType, platform: platform, hasPlatformSuffix: playerType !== raw };
     }
-    function getAccessToken(channelName, candidate) {
+    function getAccessToken(channelName, candidate, timeoutMs) {
         // The caller passes the full candidate (which keeps its own lockout key and log
         // identity); GQL needs the real pair.
         const parsed = parseBackupCandidate(candidate);
@@ -3805,10 +3855,10 @@
                 }
             }
         };
-        return gqlRequest(body, BackupTokensSignedOut === true);
+        return gqlRequest(body, BackupTokensSignedOut === true, timeoutMs);
     }
     // Send a GQL request to Twitch via the main thread (workers can't make credentialed requests)
-    function gqlRequest(body, signedOut) {
+    function gqlRequest(body, signedOut, timeoutMs) {
         if (!GQLDeviceID) {
             GQLDeviceID = '';
             const dcharacters = 'abcdefghijklmnopqrstuvwxyz0123456789';
@@ -3855,10 +3905,12 @@
                     headers
                 }
             };
-            pendingFetchRequests.set(requestId, {
-                resolve,
-                reject
-            });
+            fetchRequest.timeoutMs = timeoutMs;
+            // A missing page reply must not leave the worker's playlist promise open.
+            const timeoutId = timeoutMs && setTimeout(() => {
+                if (pendingFetchRequests.delete(requestId)) reject(new Error('Page reply timeout'));
+            }, timeoutMs);
+            pendingFetchRequests.set(requestId, { resolve, reject, timeoutId });
             postMessage({
                 key: 'FetchRequest',
                 value: fetchRequest
@@ -5681,16 +5733,22 @@
                             playPlayer(postReloadVideo, 'post-reload resume');
                         }
                         // Correct live drift after reload.
-                        // For hard reload with large drift (>5s), hard-seek to live edge to flush
+                        // For hard reload with large drift (>10s), hard-seek to live edge to flush
                         // any A/V timestamp desync from strip+BLANK_MP4+recovery activity. Drift
                         // correction at 1.1x would take minutes to catch up 30-60s of drift.
                         // For soft reload or small drift, use existing gradual catch-up.
                         if (postReloadVideo && postReloadVideo.buffered.length > 0 && postReloadVideo.readyState >= 3) {
                             const liveEdge = postReloadVideo.buffered.end(postReloadVideo.buffered.length - 1);
                             const drift = liveEdge - postReloadVideo.currentTime;
-                            if (hardReload && drift > 5 && Number.isFinite(liveEdge) && liveEdge < 3600) {
-                                console.log('[AD DEBUG] Post-hard-reload seek to live — ' + drift.toFixed(1) + 's behind, jumping to live edge to flush A/V drift');
-                                postReloadVideo.currentTime = liveEdge;
+                            if (hardReload && drift > 10 && Number.isFinite(liveEdge) && liveEdge < 3600) {
+                                // buffered.end() is the first instant with no playable data. Stay inside
+                                // the newest contiguous range and leave room for the next segment.
+                                const rangeStart = postReloadVideo.buffered.start(postReloadVideo.buffered.length - 1);
+                                const target = liveEdge - 2;
+                                if (target >= rangeStart && target > postReloadVideo.currentTime) {
+                                    console.log('[AD DEBUG] Post-hard-reload seek with 2s buffer, previous drift ' + drift.toFixed(1) + 's');
+                                    postReloadVideo.currentTime = target;
+                                }
                             } else if (drift > 2) {
                                 console.log('[AD DEBUG] Post-reload live drift correction: ' + drift.toFixed(1) + 's behind');
                                 startDriftCorrection(postReloadVideo);
@@ -5713,7 +5771,7 @@
     async function handleWorkerFetchRequest(fetchRequest) {
         // 5s AbortController timeout — bounds worst-case wait when Twitch GQL hangs.
         const controller = new AbortController();
-        const timeoutMs = 5000;
+        const timeoutMs = Math.min(5000, Math.max(1, Number(fetchRequest.timeoutMs) || 5000));
         const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
         try {
             const response = await window.realFetch(fetchRequest.url, {

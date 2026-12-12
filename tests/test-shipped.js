@@ -10344,7 +10344,7 @@ function signedOutBackupTokens() {
         check(file + ': only backup tokens go signed out, on by default (68.5.126), off only by the exact string false, and injected', () => {
             const src = read(file);
             assert.ok(src.includes('scope.BackupTokensSignedOut = true;'), 'default on');
-            assert.ok(src.includes('return gqlRequest(body, BackupTokensSignedOut === true);'), 'getAccessToken passes the flag');
+            assert.ok(src.includes('return gqlRequest(body, BackupTokensSignedOut === true, timeoutMs);'), 'getAccessToken passes the flag');
             assert.ok(src.includes('gqlRequest(batch).then('), 'the ad-tracking events stay signed in');
             assert.ok(src.includes('                    BackupTokensSignedOut = ${BackupTokensSignedOut};\n'), 'injected into the worker');
             const at = src.indexOf("const lsBackupTokensSignedOut = localStorage.getItem('twitchAdSolutions_backupTokensSignedOut');");
