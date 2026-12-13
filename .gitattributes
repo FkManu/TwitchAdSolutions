@@ -1,0 +1,4 @@
+vaft/*.js text eol=lf
+vaft/test/*.js text eol=lf
+vaft/test/*.cjs text eol=lf
+tests/extract.js text eol=lf

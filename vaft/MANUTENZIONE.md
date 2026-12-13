@@ -1,50 +1,48 @@
-# Analisi e manutenzione di VAFT
+# VAFT per Opera GX · versione stabile 68.5.136.1
 
-La base è il commit `c51ef2f` di `pixeltris/TwitchAdSolutions`, archiviato il 5 marzo 2026. L'ultima modifica allo scriptlet è `f8f8670`, del 28 febbraio 2026. La licenza e l'attribuzione sono nel file `LICENSE`. [Commit di partenza](https://github.com/pixeltris/TwitchAdSolutions/commit/c51ef2fe8f667f9dc9216eb550924cf0d732ce27) · [Ultima modifica allo scriptlet](https://github.com/pixeltris/TwitchAdSolutions/commit/f8f86706daf90daa534b26bce5b2f01238667d5f)
+Il ramo `vaft-ryanbr-smooth` parte da [ryanbr/TwitchAdSolutions, 68.5.136](https://github.com/ryanbr/TwitchAdSolutions/commit/0fbb1a9593b662f32078b5178fc21b171a4ab974), derivato da pixeltris. La licenza MIT originale si trova in LICENSE. Il ramo principale distribuisce i due script standard del [tag v68.5.136.1](https://github.com/FkManu/TwitchAdSolutions/releases/tag/v68.5.136.1). I permalink nel [README](../README.md) puntano al commit verificato.
 
-## Percorso del codice
+## Prova manuale
 
-| Punto di ingresso | Ruolo |
-| --- | --- |
-| `hookWindowWorker` | Installa un wrapper per `Worker` nella pagina e compone il sorgente eseguito nel worker del player. |
-| `hookWorkerFetch` | Intercetta richieste del worker. Distingue le playlist master, che elencano le varianti disponibili, dalle playlist media, che elencano i segmenti. |
-| `processM3U8` e `stripAdSegments` | Interpretano la playlist media e gestiscono lo stato pubblicitario e il fallback. |
-| `hookFetch` | Osserva le richieste della pagina e sincronizza i metadati di sessione con i worker. |
-| `getPlayerAndState`, `monitorPlayerBuffering` e `doTwitchPlayerTask` | Usano internals del player per rilevare stalli, riprendere la riproduzione o ricaricare. |
+1. Disattiva le altre versioni di VAFT e gli altri filtri specifici per Twitch, incluso un eventuale scriptlet uBO. Usa un solo formato.
+2. Installa uno dei due formati dal README. Tampermonkey mostra ancora la parola `preview` nel nome della build promossa a stabile. Gli aggiornamenti automatici sono disabilitati.
+3. Riapri la live. Cerca `[FkManu 68.5.136.1]` e `hookWorkerFetch (vaft)` in console. Un messaggio `CONFLICT` indica una doppia installazione.
+4. Annota qualità, buffer e durata percepita della pausa. Per la diagnosi bastano le righe `Ad detected`, `Backup sequence mismatch`, `timed out`, `Backup search paused`, `backup found in`, `Holding the main stream` e `Finished blocking ads`. Escludi URL, token, cookie e identificativi personali.
+5. Per tornare indietro disattiva la 68.5.136.1, riattiva la configurazione precedente e ricarica la scheda.
 
-Lo scriptlet uBlock Origin inizia con l'intestazione della risorsa. Il file `.user.js` ha invece i metadati per il gestore userscript. Il corpo a monte coincide dopo la rimozione delle intestazioni e del controllo iniziale dell'hostname dello scriptlet. Per analizzare la baseline con REA, è stata creata una copia del solo JavaScript senza la prima riga dello scriptlet. La lettura del sorgente e i test eseguiti sul worker generato confermano i percorsi descritti qui. [Sorgente originale](https://github.com/pixeltris/TwitchAdSolutions/blob/c51ef2fe8f667f9dc9216eb550924cf0d732ce27/vaft/vaft-ublock-origin.js)
+## Evidenze e interventi
 
-## Correzione verificata
+REA 6.10.1 ha ricostruito staticamente i due ingressi standard dopo aver rimosso la prima riga della risorsa uBO. Ha letto due sorgenti e visitato 63.316 nodi AST senza errori di parsing. Il grafo ha copertura parziale. Le funzioni serializzate nel worker richiedono prove dinamiche.
 
-Il precedente wrapper di `fetch` avviava un'elaborazione asincrona senza collegarne il risultato alla promessa restituita al player. Se il parser generava un errore dopo una risposta HTTP 200, la promessa del player rimaneva in sospeso. Due esempi riprodotti sono un tag `SERVER-TIME` assente e una playlist con una variante priva di `CODECS`. Le specifiche HLS raccomandano `CODECS` per `EXT-X-STREAM-INF`. [RFC 8216, sezione 4.3.4.2](https://www.rfc-editor.org/rfc/rfc8216.html#section-4.3.4.2)
+In `vaft.user.js` e `vaft-ublock-origin.js`, `hookWorkerFetch` associa il master alle varianti. `processM3U8` cerca indicatori pubblicitari, valuta il ritorno di segmenti live e, se necessario, prova in ordine le sorgenti alternative. Per ciascuna riusa il master o lo richiede e sceglie la variante tramite `getStreamUrlForResolution`. Se la sorgente contiene ancora pubblicità può conservarla per verifiche successive. Il controllo finale protegge il player dai salti di numerazione. `stripAdSegments` gestisce i segmenti pubblicitari residui. Se nessuna sorgente ha video live compatibile rimangono possibili immagini nere o pause.
 
-Il wrapper ora attende il risultato del parsing. Se l'elaborazione fallisce, restituisce la risposta originale ancora leggibile. Le varianti con codec sconosciuto restano nella playlist e le nuove mappature master vengono registrate dopo il parsing. I test simulano rete e worker e coprono entrambe le distribuzioni.
+Con la 68.5.136 un candidato senza annunci ma numerato troppo avanti o indietro può fermare la ricerca prima del controllo finale. Il rifiuto a quel punto sospende la ricerca ordinaria fino a 20 secondi nella versione standard. Nel test a sequenza 120, i candidati 2 e 300 impedivano entrambi di raggiungere il secondo candidato allineato. In Opera GX la fixture con sequenze 3 e 150 ha riprodotto il rifiuto nei due formati. Il messaggio a monte che attribuisce il blocco a pubblicità su ogni alternativa può comparire anche in questo caso.
 
-## Qualità durante gli annunci
+- La 68.5.136.1 anticipa il controllo sulle sequenze AVC quando la rimozione è attiva. Usa le soglie originali di dieci segmenti e conserva la verifica finale. La numerazione è una regola prudenziale del progetto, non una prova di sincronizzazione fra playlist HLS.
+- Per la ricerca ordinaria si assegnano 2.100 ms per ciclo e al massimo 1.100 ms per richiesta, inclusa la lettura del corpo. Se resta poco tempo, il prossimo ciclo parte dal candidato rinviato. La verifica parallela delle sessioni già trattenute ha un limite separato di 900 ms. Questi limiti possono escludere sorgenti lente. Timer sospesi dal browser e tempo di decodifica possono allungare la pausa.
+- `gqlRequest` rimuove le richieste di backup rimaste senza risposta dalla pagina. Il limite del worker copre anche il caso in cui non arrivi il messaggio di risposta.
+- `doTwitchPlayerTask` mantiene il refresh di sicurezza. Dopo il refresh usa il recupero graduale quando ci sono più di due e fino a dieci secondi di video davanti alla posizione corrente. Sopra dieci secondi un salto lascia due secondi di margine e verifica l'intervallo scaricato. Il buffer è distinto dalla latenza rispetto alla trasmissione.
+- Il tag include anche gli script di test 715.0.97.1. Il ramo principale contiene solo i due formati standard di VAFT.
 
-Durante il caricamento VAFT prova i profili in ordine `embed`, `popout`, `autoplay`, con un tentativo per profilo nei primi 1,5 secondi. Se trova una playlist pulita alla qualità già usata dal player, la seleziona subito. Se trova solo una qualità inferiore, la tiene disponibile e cerca di meglio nei profili rimanenti. La 360p resta un ripiego.
+## Riproduzione
 
-Per ogni playlist master, `getStreamForResolution` considera le varianti entro risoluzione e frame rate correnti quando questi dati sono disponibili. Scarta le famiglie di codec incompatibili note e ordina le altre varianti per risoluzione, frame rate e banda dichiarata. Il log riporta il profilo e la variante effettivamente scelti, per esempio `Blocking midroll ads (popout, 1920x1080 @ 60 fps)`.
+Sul ramo principale, con Node 24, eseguire `node --test vaft/test/playlist.test.cjs` per verificare entrambi i formati standard. Per riprodurre le tre suite complete sul tag `v68.5.136.1`, eseguire `node tests/test.js`, `node tests/test-shipped.js` e `node --test vaft/test/playlist.test.cjs`. I test nuovi eseguono il codice del worker con playlist sintetiche, rete simulata e risposte della pagina controllate. La suite a monte verifica anche la parità fra i quattro ingressi. I file JavaScript usano LF per il parser dei test.
 
-## Aggiornamenti futuri
+Per il laboratorio impostare `VAFT_LAB_PLAYWRIGHT` al modulo Playwright, `VAFT_LAB_FFMPEG` all'eseguibile FFmpeg, `VAFT_LAB_ENGINES=chromium`, `VAFT_LAB_EDGE` all'eseguibile di Opera GX e `VAFT_LAB_OUTPUT` a una nuova cartella. Avviare `node vaft/test/playback-lab.cjs`. Per il confronto impostare anche `VAFT_SOURCES` alla cartella vaft della versione originale. Usare una cartella di output diversa a ogni confronto.
 
-### Diagnostica della build 37.0.1
+Il laboratorio avvia il browser con profilo isolato, carica direttamente lo script, intercetta la rete e genera segmenti audio e video con FFmpeg. Il player MediaSource è simulato. Il tempo di selezione parte dalla richiesta della playlist pubblicitaria e usa master già disponibili. Il primo fotogramma dopo il refresh si misura dall'inizio dei tre controlli di rientro ravvicinati. Gli eventi di attesa, stallo e arretramento vengono contati durante sette secondi di osservazione dopo il riavvio. Il test lento usa CPU rallentata di quattro volte, ritardi variabili, prima sorgente ferma e passaggio 1080p → 360p → 1080p.
 
-- `[VAFT] page hooks installed` e `hookWorkerFetch (vaft)` riportano la build nel contesto della pagina e in quello del worker del player.
-- `Blocking ads` riporta la variante selezionata, la qualità di partenza (`target` e `targetFps`), quanti profili sono stati considerati (`profiles`) e il tempo di selezione (`elapsedMs`). `reason` distingue qualità corrispondente (`matched-quality`), qualità inferiore (`lower-quality`), profilo di ripiego (`fallback-profile`) e playlist originale (`no-usable-variant`).
-- `master cache refresh` indica che VAFT ricostruisce la cache partendo dalla playlist master appena ricevuta. Il controllo usa l'URL già letto dalla playlist, compresi i parametri. Se quel controllo fallisce, il log indica il codice HTTP o il tipo di errore.
-- `original playlist returned` distingue playlist master e media e indica se il problema è avvenuto durante lettura (`read`) o elaborazione (`process`). Queste righe evitano URL, token e messaggi grezzi di eccezione.
+I test non misurano il comportamento delle estensioni installate, l'intervallo fra richieste di Twitch o la disponibilità reale di sorgenti pulite. Per HEVC e AV1 restano i controlli di compatibilità a monte.
 
-### Flusso di prova e rilascio
+## Risultati del 13 dicembre 2026
 
-1. Registra il sintomo e la versione in uso. Se mancano i messaggi del worker, parti dall'iniezione dello script. Se manca una qualità o una playlist si blocca, parti dal ramo master. Se il player resta in buffering a playlist valida, parti dal monitor del player.
-2. Riproduci il problema con una fixture sintetica. Aggiorna i due formati VAFT e controlla dalla radice del repo con Node.js 24.
+Le tre suite Node hanno superato 85, 1.816 e 45 verifiche. La suite da 85 usa anche copie locali di funzioni. La suite da 1.816 carica i file distribuiti. Le 45 verifiche aggiuntive includono timeout, salto della prima sorgente incompatibile, ricerca a cache vuota e intervalli discontinui.
 
-   ```powershell
-   node --test vaft/test/playlist.test.cjs
-   ```
+| Caso Opera GX, due formati | Selezione | Primo fotogramma dopo il refresh |
+| --- | --- | --- |
+| Prima sorgente adatta a 360p | 10 ms | 373–433 ms |
+| Seconda sorgente allineata a 360p | 87–101 ms | 422–444 ms |
+| Seconda sorgente allineata a 1080p | 94–95 ms | 861–893 ms |
+| Sorgente bloccata e CPU rallentata | 1.283 ms | 1.703 ms |
 
-3. Apri una pull request verso `main` nella repository di Free Adv Twitch Script. Il workflow `VAFT offline tests` esegue gli stessi controlli in GitHub Actions. Verifica anche l'iniezione e la riproduzione in un profilo browser di prova prima del merge.
-4. Allinea `@version` e il valore di `vaftBuild` in entrambi i file. Dopo i controlli, crea manualmente una bozza di release GitHub per il tag corrispondente, per esempio `v37.0.1`, e verifica che punti al commit collaudato. Aggiungi alle note i link Raw fissati a quel commit per entrambi gli script. Lo userscript usa `@downloadURL none` per mantenere il passaggio alla versione successiva manuale. [Release di GitHub](https://docs.github.com/en/repositories/releasing-projects-on-github/managing-releases-in-a-repository)
-
-Il collaudo di questa patch è offline. La compatibilità con il player Twitch attuale richiede una verifica nel browser.
+In tutti gli otto casi il laboratorio ha osservato un refresh e nessun evento di attesa, stallo o arretramento nei sette secondi successivi alla ripartenza. Con il codice originale e la prima sorgente adatta a 360p si è verificata un'attesa in entrambi i formati. I file allegati al pacchetto riportano le quattro prove di controllo e le otto finali.
