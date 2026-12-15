@@ -1,6 +1,10 @@
-# VAFT per Opera GX · versione stabile 68.5.136.1
+# VAFT 68.5.136.2
 
-Il ramo `vaft-ryanbr-smooth` parte da [ryanbr/TwitchAdSolutions, 68.5.136](https://github.com/ryanbr/TwitchAdSolutions/commit/0fbb1a9593b662f32078b5178fc21b171a4ab974), derivato da pixeltris. La licenza MIT originale si trova in LICENSE. Il ramo principale distribuisce i due script standard del [tag v68.5.136.1](https://github.com/FkManu/TwitchAdSolutions/releases/tag/v68.5.136.1). I permalink nel [README](../README.md) puntano al commit verificato.
+[Installazione, aggiornamenti, diagnostica e test della versione attuale](PROVA-68.5.136.2.md). Prima di ogni pubblicazione su main verifica entrambi i formati e incrementa la versione dello userscript. Le URL di aggiornamento restano invariate.
+
+## Archivio della versione stabile 68.5.136.1
+
+Il ramo `vaft-ryanbr-smooth` parte da [ryanbr/TwitchAdSolutions, 68.5.136](https://github.com/ryanbr/TwitchAdSolutions/commit/0fbb1a9593b662f32078b5178fc21b171a4ab974), derivato da pixeltris. La licenza MIT originale si trova in LICENSE. Il ramo principale distribuiva i due script standard del [tag v68.5.136.1](https://github.com/FkManu/TwitchAdSolutions/releases/tag/v68.5.136.1). I permalink per il rollback nel [README](../README.md) puntano al commit verificato.
 
 ## Prova manuale
 

@@ -56,7 +56,7 @@ for (const file of ['vaft/vaft.user.js','vaft/vaft-ublock-origin.js']) {
         const start = Date.now();
         await w.poll();
         assert.ok(Date.now() - start < 2600);
-        assert.equal(w.si.ResumeBackupType,'embed');
+        assert.equal(w.si.ResumeBackupType,'dashboard');
         assert.equal(w.messages.some(m => m.key === 'ReloadPlayer'),false);
         assert.equal(await w.poll(),media('live'));
         assert.deepEqual(w.requests,['site','popout','mobile_web','dashboard','embed']);
@@ -149,7 +149,7 @@ for (const file of ['vaft/vaft.user.js','vaft/vaft-ublock-origin.js']) {
         let now=1800000000000;
         w.scope.Date=class extends Date { static now(){return now;} };
         await w.poll(media('previous'));
-        for(let i=0;i<150;i++){
+        for(let i=0;i<200;i++){
             const result=await w.poll(ad);
             assert.doesNotMatch(result,/previous0\.ts/);
             assert.ok(w.scope.AdSegmentCache.has('https://local.invalid/advert0.ts'));
@@ -157,7 +157,7 @@ for (const file of ['vaft/vaft.user.js','vaft/vaft-ublock-origin.js']) {
         }
         assert.equal(w.si.BackupScan.checksLeft,0);
         assert.equal(w.si.ActiveBackupPlayerType,null);
-        assert.equal(w.requests.length,130);
+        assert.equal(w.requests.length,162);
         assert.equal(w.messages.some(m=>m.key==='FetchRequest'||m.key==='ReloadPlayer'),false);
     });
     test(file + ' a held feed must advance twice and match the live clock',async()=>{
@@ -232,6 +232,98 @@ for (const file of ['vaft/vaft.user.js','vaft/vaft-ublock-origin.js']) {
         await w.poll(dated);
         assert.equal(w.requests.length,calls+1);
     });
+    test(file + ' verifies two standbys in parallel and checks the active playlist first', async()=>{
+        const pending = [];
+        const hold = () => new Promise(resolve=>pending.push(resolve));
+        const variants = {site:media('primary'), embed:hold, popout:hold};
+        const w=worker(file,variants);
+        assert.equal(await w.poll(),media('primary'));
+        assert.equal(await w.poll(),media('primary'));
+        const scan=w.si.BackupScan;
+        assert.equal(pending.length,2);
+        assert.equal(scan.reserves.size,0);
+        pending[0](new Response(ad));
+        pending[1](new Response(media('ready')));
+        await scan.warming;
+        assert.deepEqual([...scan.reserves.keys()],['popout']);
+        variants.site=ad;
+        assert.equal(await w.poll(),media('ready'));
+        assert.equal(w.si.ActiveBackupPlayerType,'popout');
+        assert.equal(w.messages.at(-1).isStrippingAdSegments,false);
+        assert.deepEqual(w.requests,['site','site','embed','popout','site']);
+        assert.ok(w.logs.some(m=>m.includes('Using verified standby')));
+        assert.equal(scan.reserves.size,0);
+    });
+    test(file + ' an old reserve cannot override an ad on its latest poll', async()=>{
+        let now=1800000000000;
+        const variants={site:media('primary'),embed:media('other')};
+        const w=worker(file,variants);
+        w.scope.Date=class extends Date {static now(){return now;}};
+        await w.poll(); await w.poll(); await w.si.BackupScan.warming;
+        assert.equal(w.si.BackupScan.reserves.size,1);
+        now+=1200;
+        variants.site=variants.embed=ad;
+        assert.doesNotMatch(await w.poll(),/other0\.ts|primary0\.ts/);
+        assert.equal(w.si.BackupScan.waiting,true);
+        assert.equal(w.requests.filter(t=>t==='embed').length,2);
+    });
+    test(file + ' delayed standby cannot change the next break',async()=>{
+        let finish;
+        const w=worker(file,{site:media('primary'),embed:()=>new Promise(resolve=>{finish=resolve;})});
+        await w.poll(); await w.poll();
+        const old=w.si.BackupScan;
+        for(let i=0;i<3;i++)await w.poll(media('back',121+i));
+        finish(new Response(media('late')));
+        await old.warming;
+        assert.equal(old.reserves.size,0);
+        assert.equal(w.si.BackupScan,null);
+        assert.equal(w.si.ActiveBackupPlayerType,null);
+    });
+    test(file + ' only two additional masters can be opened in the background', async()=>{
+        const w=worker(file,{site:media('primary'),embed:null,popout:null,dashboard:null});
+        let now=1800000000000,opens=0;
+        w.scope.Date=class extends Date {static now(){return now;}};
+        w.scope.getAccessToken=async (_,type)=>{
+            opens++;
+            return Response.json({data:{streamPlaybackAccessToken:{signature:'fixture',value:type}}});
+        };
+        for(let i=0;i<10;i++){
+            const seq=120+i;
+            const result=await w.scope.processM3U8(url,media('advert',seq,true),async href=>{
+                const target=new URL(href);
+                return new Response(target.pathname.includes('/channel/hls/') ? master(target.searchParams.get('token')) :
+                    media(target.pathname.slice(1,-5),seq));
+            });
+            assert.equal(result,media('site',seq));
+            await w.si.BackupScan.warming;
+            now+=2000;
+        }
+        assert.equal(opens,2);
+        assert.equal(w.si.BackupScan.reserves.size,2);
+    });
+    test(file + ' stuck clock and stuck picture each cause one bounded player refresh',()=>{
+        for(const mode of ['clock','picture','post-ad','paused','user','background','offline','ads','seeking','moving','vod','recent','noBackup']){
+            let now=1800000000000,frames=42;
+            const st={inAdBreak:mode!=='post-ad',adBreakEndedAt:now,hasLiveBackup:mode!=='noBackup',
+                userPauseIntent:mode==='user',allBackupsAdLaden:mode==='ads',lastReloadAt:mode==='recent'?now:0};
+            const video={currentTime:7,videoHeight:1080,readyState:4,paused:mode==='paused',seeking:mode==='seeking',
+                playbackRate:1,getVideoPlaybackQuality:()=>({totalVideoFrames:frames})};
+            const pm={player:{getHTMLVideoElement:()=>video,isPaused:()=>false},state:{props:{content:{type:mode==='vod'?'vod':'live'}}}};
+            const calls=[];
+            const check=vm.runInNewContext('('+extractFunction(file,'recoverFrozenLive')+')',{
+                Date:{now:()=>now},playerBufferState:st,isOfflineNow:()=>mode==='offline', isDocumentHidden:()=>mode==='background',
+                console:{log(){}},doTwitchPlayerTask:(...args)=>calls.push(args)
+            });
+            for(let i=0;i<=(mode==='recent'?14:60);i++){
+                if(mode==='picture'||mode==='moving')video.currentTime++;
+                if(mode==='moving')frames+=30;
+                check(pm);
+                if(i<(mode==='picture'?8:6))assert.equal(calls.length,0);
+                now+=1000;
+            }
+            assert.deepEqual(calls,['clock','picture','post-ad'].includes(mode)?[[false,true,'early',true]]:[],mode);
+        }
+    });
 }
 function hungBody({signal}) {
     return { status:200, text:() => new Promise((resolve,reject) => {
@@ -242,7 +334,7 @@ test('uBO resource and userscript contain matching worker functions', () => {
     const ubo = 'vaft/vaft-ublock-origin.js';
     assert.match(read(ubo), /^twitch-videoad\.js text\/javascript\n/);
     assert.doesNotMatch(read(ubo), /\n[ \t]*\n/);
-    for (const name of ['processM3U8','processMediaPoll','gqlRequest','getAccessToken','handleWorkerFetchRequest']) {
+    for (const name of ['recoverFrozenLive','processM3U8','processMediaPoll','gqlRequest','getAccessToken','handleWorkerFetchRequest']) {
         const code = file => extractFunction(file,name).split('\n').filter(l => l.trim() && !l.trim().startsWith('//')).join('\n');
         assert.equal(code(ubo),code('vaft/vaft.user.js'));
     }

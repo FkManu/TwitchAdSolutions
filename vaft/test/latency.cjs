@@ -75,10 +75,26 @@ async function scenario(scope, profile, seconds, opens, candidate) {
     const rows=[];
     for(const file of ['vaft/vaft.user.js','vaft/vaft-ublock-origin.js']){
         const w=worker(file,{});
+        if(process.argv.includes('--offsets')){
+            // Hold out off-grid timings and request order from the regular matrix.
+            for(const interval of [975,1470,1890,2320]){
+                for(const opens of [0,13.7,15.3,17.8,18.6,19.5]){
+                    for(const [index,type] of types.entries()){
+                        const rtt=[110,410,70,270,575,190,320,85,240];
+                        rtt.push(...rtt.splice(0,index));
+                        const profile={name:'offset-'+interval,interval,rtt,warm:interval<1600};
+                        rows.push({file,...await scenario(w.scope,profile,60,opens,type)});
+                    }
+                }
+            }
+            continue;
+        }
         for (const profile of [
             {name:'warm',warm:true,rtt:[65],interval:1000},
             {name:'cold',warm:false,rtt:[90,130,70],interval:1000},
-            {name:'jitter',warm:false,rtt:[250,420,130,320,500,110],interval:2000}
+            {name:'jitter',warm:false,rtt:[250,420,130,320,500,110],interval:2000},
+            {name:'slow',warm:false,rtt:[480,620,330,580,270,440],interval:2250},
+            {name:'variable',warm:true,rtt:[90,270,350,480,135,210,310],interval:1750}
         ])for(const duration of [30,60,120])for(const opens of [0,6,12,15,18,30,Infinity]){
             if(opens===duration)continue;
             for(const type of opens===Infinity?[null]:types){

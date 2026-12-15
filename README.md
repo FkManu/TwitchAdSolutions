@@ -2,50 +2,50 @@
 
 An independently maintained continuation of VAFT, published as a fork of the original GitHub repository. [Report a playback problem](https://github.com/FkManu/TwitchAdSolutions/issues)
 
-**Stable release · [68.5.136.1](https://github.com/FkManu/TwitchAdSolutions/releases/latest)**
+**Current release · [68.5.136.2](https://github.com/FkManu/TwitchAdSolutions/releases/tag/v68.5.136.2)**
 
-VAFT tries another stream when a backup playlist has incompatible segment numbers. After a player reload, it catches up gradually for moderate delays. Playback can still pause when no compatible live feed is available.
+VAFT can check several playlists in parallel, keep up to two recently verified alternatives ready and reload a frozen live player. When every compatible feed contains ads, playback can pause until live video returns. A 20-second recovery target is not guaranteed.
 
-**Choose one installation method.** Disable any other Twitch ad blocker or older VAFT installation first. If you already installed 68.5.136.1, you have the stable build. The scripts are unchanged.
+**Upgrading from 68.5.136.1?** Switch once to a link below. The old commit links always serve 68.5.136.1, and its userscript disabled updates. The new URLs follow the `main` branch. Choose one installation method and disable duplicate VAFT scripts or filters.
 
 <a name="try-the-experimental-build"></a>
 
 ## Install with uBlock Origin
 
-[68.5.136.1 · uBlock Origin permalink (Raw)](https://raw.githubusercontent.com/FkManu/TwitchAdSolutions/f4c648e4a88cf94fc132bbebe422b807accf9985/vaft/vaft-ublock-origin.js)
+[Current uBlock Origin resource (Raw)](https://raw.githubusercontent.com/FkManu/TwitchAdSolutions/main/vaft/vaft-ublock-origin.js)
 
-1. In the uBlock Origin dashboard, open **My filters**, add this rule, and apply changes.
+1. In the full uBlock Origin dashboard, open **My filters**, add this rule and apply changes.
 
    ```text
    twitch.tv##+js(twitch-videoad)
    ```
 
-2. Under **Settings**, enable **I am an advanced user** and open the gear icon. Set `userResourcesLocation` to the Raw URL below. If you used a previous VAFT URL, including the local test server, replace that URL and keep any unrelated resource URLs.
+2. Under **Settings**, enable **I am an advanced user** and open the gear icon. Replace the previous VAFT URL in `userResourcesLocation`. Keep any unrelated URLs.
 
    ```text
-   userResourcesLocation https://raw.githubusercontent.com/FkManu/TwitchAdSolutions/f4c648e4a88cf94fc132bbebe422b807accf9985/vaft/vaft-ublock-origin.js
+   userResourcesLocation https://raw.githubusercontent.com/FkManu/TwitchAdSolutions/main/vaft/vaft-ublock-origin.js
    ```
 
-3. Apply changes, disable and re-enable uBlock Origin, then reload Twitch.
+3. Apply changes, disable and re-enable uBlock Origin, then reload Twitch. Keep this URL for future releases. The extension may cache resources, so check the version in the console if an update seems delayed.
 
 ## Install with Tampermonkey
 
-[68.5.136.1 · Tampermonkey permalink (Raw)](https://raw.githubusercontent.com/FkManu/TwitchAdSolutions/f4c648e4a88cf94fc132bbebe422b807accf9985/vaft/vaft.user.js)
+[Install or update the userscript (Raw)](https://raw.githubusercontent.com/FkManu/TwitchAdSolutions/main/vaft/vaft.user.js)
 
-Open the link with Tampermonkey installed, confirm installation and reload Twitch. The script still has `preview` in its name because the tested build was promoted unchanged. Automatic updates are disabled.
-
-## Go back to 37.0.1
-
-If the new version causes playback issues, you can restore the previous stable release. It reloads the player at the end of an ad. [37.0.1 release notes](https://github.com/FkManu/TwitchAdSolutions/releases/tag/v37.0.1)
-
-- **uBlock Origin**. Replace the VAFT URL in `userResourcesLocation` with the link below. Apply the change, disable and re-enable uBlock Origin, then reload Twitch. [37.0.1 uBlock Origin script (Raw)](https://raw.githubusercontent.com/FkManu/TwitchAdSolutions/7f712b22f30ff40c39ede05a3eed263a09e8032d/vaft/vaft-ublock-origin.js)
-- **Tampermonkey**. Disable 68.5.136.1 first. Open the link below, confirm installation and reload Twitch. [37.0.1 Tampermonkey userscript (Raw)](https://raw.githubusercontent.com/FkManu/TwitchAdSolutions/7f712b22f30ff40c39ede05a3eed263a09e8032d/vaft/vaft.user.js)
+Open the link with Tampermonkey installed, confirm the installation or update and reload Twitch. The existing script name still includes `preview` so Tampermonkey can recognize the installation. Keep update checks enabled to receive future versions from `main` on Tampermonkey’s schedule. You can also check for updates manually.
 
 ## Verify installation
 
-Open the console on a Twitch live stream. Look for `[FkManu 68.5.136.1]` and `hookWorkerFetch (vaft)`. If you see `CONFLICT`, check for duplicate installations. When reporting playback problems, include the version, browser and relevant log lines. Remove private URLs and tokens.
+Open the console on a Twitch live stream. Look for `[FkManu 68.5.136.2]` and `hookWorkerFetch (vaft)`. If you see `CONFLICT`, check for duplicate installations. When reporting playback problems, include the version, browser and relevant log lines. Remove private URLs and tokens.
 
-The Raw links are pinned to a commit. To update or roll back, switch to the link for the version you want. Contributors can find test and release instructions in the [maintenance notes](vaft/MANUTENZIONE.md).
+## Roll back to 68.5.136.1
+
+These original permalinks still serve the [previous stable release](https://github.com/FkManu/TwitchAdSolutions/releases/tag/v68.5.136.1). For uBlock Origin, replace the VAFT resource URL with the pinned URL. For Tampermonkey, disable the current script before installing the previous version and check that only one copy runs.
+
+- [68.5.136.1 · uBlock Origin permalink (Raw)](https://raw.githubusercontent.com/FkManu/TwitchAdSolutions/f4c648e4a88cf94fc132bbebe422b807accf9985/vaft/vaft-ublock-origin.js)
+- [68.5.136.1 · Tampermonkey permalink (Raw)](https://raw.githubusercontent.com/FkManu/TwitchAdSolutions/f4c648e4a88cf94fc132bbebe422b807accf9985/vaft/vaft.user.js)
+
+[Older 37.0.1 release](https://github.com/FkManu/TwitchAdSolutions/releases/tag/v37.0.1) · [Test results and reproduction steps in Italian](vaft/PROVA-68.5.136.2.md)
 
 ## Credits and history
 
