@@ -40,17 +40,27 @@ for (const file of ['vaft/vaft.user.js','vaft/vaft-ublock-origin.js']) {
         assert.equal(await w.poll(),media('live'));
         assert.ok(Date.now() - start < 2000);
         assert.deepEqual(w.requests,['site','embed']);
-        assert.ok(w.logs.some(m => m.includes('timed out')));
+        assert.ok(w.logs.some(m => m.includes('Faster cached playlist')));
+        assert.ok(Date.now()-start < 850);
+    });
+    test(file + ' faster invalid replies cannot displace a valid first playlist', async () => {
+        for(const second of [ad,media('far',999),media('ended')+'#EXT-X-ENDLIST\n',media('ad').replaceAll(',live',',Amazon|fixture')]){
+            const w=worker(file,{site:()=>new Promise(resolve=>setTimeout(()=>resolve(new Response(media('valid'))),230)),embed:second});
+            assert.equal(await w.poll(),media('valid'));
+            assert.deepEqual(w.requests,['site','embed']);
+            assert.equal(w.si.ActiveBackupPlayerType,'site');
+        }
     });
     test(file + ' slow sources yield to next poll without early reload',async () => {
-        const w = worker(file,{site:hungBody,popout:hungBody,embed:media('live')});
+        const w = worker(file,{site:hungBody,popout:hungBody,mobile_web:hungBody,dashboard:hungBody,embed:media('live')});
         const start = Date.now();
         await w.poll();
         assert.ok(Date.now() - start < 2600);
         assert.equal(w.si.ResumeBackupType,'embed');
         assert.equal(w.messages.some(m => m.key === 'ReloadPlayer'),false);
         assert.equal(await w.poll(),media('live'));
-        assert.deepEqual(w.requests,['site','popout','embed']);
+        assert.deepEqual(w.requests,['site','popout','mobile_web','dashboard','embed']);
+        assert.ok(w.logs.some(m=>m.includes('timed out')));
         assert.equal(w.si.ResumeBackupType,null);
     });
     test(file + ' missing sequence falls back to existing selection rules',async () => {
@@ -139,7 +149,7 @@ for (const file of ['vaft/vaft.user.js','vaft/vaft-ublock-origin.js']) {
         let now=1800000000000;
         w.scope.Date=class extends Date { static now(){return now;} };
         await w.poll(media('previous'));
-        for(let i=0;i<90;i++){
+        for(let i=0;i<150;i++){
             const result=await w.poll(ad);
             assert.doesNotMatch(result,/previous0\.ts/);
             assert.ok(w.scope.AdSegmentCache.has('https://local.invalid/advert0.ts'));
@@ -147,7 +157,7 @@ for (const file of ['vaft/vaft.user.js','vaft/vaft-ublock-origin.js']) {
         }
         assert.equal(w.si.BackupScan.checksLeft,0);
         assert.equal(w.si.ActiveBackupPlayerType,null);
-        assert.equal(w.requests.length,26);
+        assert.equal(w.requests.length,130);
         assert.equal(w.messages.some(m=>m.key==='FetchRequest'||m.key==='ReloadPlayer'),false);
     });
     test(file + ' a held feed must advance twice and match the live clock',async()=>{

@@ -230,8 +230,8 @@ async function runCase(browser, engine, file, height, mode) {
             playback.waits === 0 && playback.stalls === 0 && playback.frameRepeats === 0 &&
             playback.audio.some(coversPlayback) && playback.video.some(coversPlayback);
         const expected = waiting ? messages.some(m=>m.includes('Search suspended')) : mode === 'steady' || messages.some(m => m.includes(
-            mode === 'matching' ? 'Backup sequence mismatch' : 'timed out'));
-        const passed = expected && selectionMs < 2000 && (waiting || entry.height === backupHeight) &&
+            mode === 'matching' ? 'Backup sequence mismatch' : 'Faster cached playlist'));
+        const passed = expected && selectionMs < (mode === 'limited' ? 900 : 2000) && (waiting || entry.height === backupHeight) &&
             playback.reloads === 1 && firstFrameMs !== null && firstFrameMs >= 0 && firstFrameMs < 3000 &&
             playback.height === height && playback.advancedSeconds <= playback.watchMs / 1000 + 0.9 && continuous;
         log({ ...verdict, status: passed ? 'passed' : 'failed' });

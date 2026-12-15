@@ -1726,11 +1726,10 @@ twitch-videoad.js text/javascript
     // check the next source"). The abort surfaces as an AbortError, which the call sites' existing
     // catch paths already handle as a failed source and move past.
     // Serialized into the worker blob — must not reference outer-scope variables.
-    async function fetchWithTimeout(realFetch, url, timeoutMs, label) {
+    async function fetchWithTimeout(realFetch, url, timeoutMs, label, controller = new AbortController()) {
         // Explicit, rather than letting fetch() resolve the string "undefined" against the origin:
         // both call sites below derive their URL from a regex match or a lookup that can come back empty.
         if (!url) { throw new Error(label + ': no URL to fetch'); }
-        const controller = new AbortController();
         let timedOut = false;
         const timer = setTimeout(() => { timedOut = true; try { controller.abort(); } catch {} }, timeoutMs);
         try {
@@ -2618,7 +2617,7 @@ twitch-videoad.js text/javascript
             // Sessions carrying ads can be sampled again without opening new ones.
             const bounded = IsAdStrippingEnabled && !isEnhanced && SimulatedAdsDepth === 0;
             const scan = bounded ? (streamInfo.BackupScan ??= {
-                seen: new Set(), pass: 1, retryAt: 0, checkingAt: 0, checksLeft: 24,
+                seen: new Set(), pass: 1, retryAt: 0, checkingAt: 0, checksLeft: 128, started: Date.now(),
                 waiting: false, lastGood: null
             }) : null;
             const backupSearchStart = Date.now();
@@ -2834,9 +2833,57 @@ twitch-videoad.js text/javascript
                 }
                 playerTypesToTry.splice(0, playerTypesToTry.length, ...ready);
             }
+            // Overlap one slow cached playlist with the next cached playlist. Only
+            // the normal sequential path can commit a result or update the cache.
+            const prefetched = new Map();
+            const readVariant = async (target, index) => {
+                const type = playerTypesToTry[index];
+                const next = playerTypesToTry[index + 1];
+                const label = 'Backup variant fetch (' + type + ')';
+                if (prefetched.has(target)) {
+                    const result = await prefetched.get(target);
+                    prefetched.delete(target);
+                    if (result.error) throw result.error;
+                    return result.response;
+                }
+                const master = scan && next && streamInfo.BackupEncodingsM3U8Cache[next];
+                if (!master || requestTime() < 450 || Date.now() - streamInfo.FailedBackupPlayerTypes.get(next) < 5000) {
+                    return fetchWithTimeout(realFetch, target, requestTime(), label);
+                }
+                const controller = new AbortController();
+                let finished = false, overtaken = false;
+                const timer = setTimeout(() => {
+                    if (finished || poll.newer || requestTime() < 250) return;
+                    let href;
+                    try { href = getStreamUrlForResolution(master, currentResolution, streamInfo, false); } catch { return; }
+                    if (!href || href === target) return;
+                    const pending = fetchWithTimeout(realFetch, href, requestTime(), 'Backup variant fetch (' + next + ')')
+                        .then(response => ({ response }), error => ({ error }));
+                    prefetched.set(href, pending);
+                    pending.then(async ({ response }) => {
+                        if (finished || poll.newer || response?.status !== 200) return;
+                        const body = await response.text();
+                        if (finished || poll.newer || !validMedia(body) || !hasLiveTail(body) || hasAdTags(body) || sequenceMismatch(body)) return;
+                        const edge = getPlaylistEdgeMs(body);
+                        if (edge && getPlaylistEdgeMs(textStr) - edge > 20000) return;
+                        overtaken = true;
+                        controller.abort();
+                    }).catch(() => {});
+                }, 140);
+                try {
+                    return await fetchWithTimeout(realFetch, target, requestTime(), label, controller);
+                } catch (error) {
+                    if (!overtaken) throw error;
+                    console.log('[AD DEBUG] Faster cached playlist available (' + next + ')');
+                    return null;
+                } finally {
+                    finished = true;
+                    clearTimeout(timer);
+                }
+            };
             let freezeSwitch = null;// a clean type found during a freeze, reported once the commit is final
-            for (let playerTypeIndex = 0; !backupM3u8 && playerTypeIndex < playerTypesToTry.length; playerTypeIndex++) {
-                if (backupSearchEnd - Date.now() < 150) {
+            candidates: for (let playerTypeIndex = 0; !backupM3u8 && playerTypeIndex < playerTypesToTry.length; playerTypeIndex++) {
+                if (backupSearchEnd - Date.now() < (scan ? 350 : 150)) {
                     console.log('[AD DEBUG] Backup search paused at poll deadline, next type ' + playerTypesToTry[playerTypeIndex]);
                     streamInfo.ResumeBackupType = playerTypesToTry[playerTypeIndex];
                     break;
@@ -2932,7 +2979,16 @@ twitch-videoad.js text/javascript
                         try {
                             const streamM3u8Url = getStreamUrlForResolution(encodingsM3u8, currentResolution, streamInfo, isEnhanced && !!streamInfo.ModifiedM3U8 && streamInfo.IsUsingModifiedM3U8);
                             backupVariantByType[playerType] = describeVariant(encodingsM3u8, streamM3u8Url);
-                            const streamM3u8Response = await fetchWithTimeout(realFetch, streamM3u8Url, requestTime(), 'Backup variant fetch (' + playerType + ')');
+                            if (scan && isFreshM3u8 && requestTime() < 350) {
+                                scan.seen.delete(playerType);
+                                streamInfo.ResumeBackupType = playerType;
+                                break candidates;
+                            }
+                            const streamM3u8Response = await readVariant(streamM3u8Url, playerTypeIndex);
+                            if (!streamM3u8Response) {
+                                scan.seen.delete(playerType);
+                                break;
+                            }
                             if (poll.newer) return poll.newer;
                             if (streamM3u8Response.status == 200) {
                                 const m3u8Text = absolutizePlaylistUris(await streamM3u8Response.text(), streamM3u8Url);
@@ -2994,7 +3050,7 @@ twitch-videoad.js text/javascript
                                     }
                                     // Keep this ad-laden session for the hold's recheck below (TTV-AB 32.0.0): its ad ends
                                     // within the break, and rechecking it costs a playlist fetch, not a new token. The
-                                    // newest per type, full quality only (autoplay is the 360p last resort) and AVC only.
+                                    // newest per type, including autoplay in bounded AVC searches.
                                     if (backupHasAds && !isEnhanced && (scan || realPlayerType !== 'autoplay')) {
                                         if (!streamInfo.HeldSessionRecheck) { streamInfo.HeldSessionRecheck = { sessions: new Map(), checks: 0, adFree: 0, firstAdFreeAt: 0, selectedType: '', selectedAt: 0, skipLogged: false }; }
                                         // A fresh session for a type already watched has its own new ad, which ends later: keep whichever ends first.
@@ -3087,7 +3143,7 @@ twitch-videoad.js text/javascript
             if (scan && !backupM3u8 && !streamInfo.ResumeBackupType && !scan.waiting) {
                 scan.waiting = true;
                 scan.retryAt = Date.now() + 6000;
-                scan.checkingAt = Math.max(scan.checkingAt, Date.now() + 1500);
+                scan.checkingAt = Math.max(scan.checkingAt, Date.now() + (heldRecheck?.sessions.size > 4 ? 950 : 1650));
                 scan.lastGood = null;
                 streamInfo.ActiveBackupPlayerType = null;
                 console.log('[AD DEBUG] Search suspended pass=' + scan.pass + ' tried=' + scan.seen.size
@@ -3104,16 +3160,20 @@ twitch-videoad.js text/javascript
                 // A session one look into confirming goes first, then the one looked at longest ago, so every session
                 // is seen within a couple of polls rather than the same 4 every time (upstream orders them so too).
                 const nativeEdge = getPlaylistEdgeMs(textStr);
+                // Check the whole pool in two polls early on. Later, conserve
+                // requests for long pods while still confirming advancing video.
+                const urgent = scan && Date.now() - scan.started <= 20000;
                 const heldCandidates = [...heldRecheck.sessions].filter(([type, session]) => {
                     if (holdingLastResort && type === streamInfo.LastCommittedBackupPlayerType) return false;
                     // Preserve checks for the end of long pods. Compare playlist clocks only.
                     const remaining = session.adEnd - nativeEdge;
                     return !scan || !nativeEdge || !(remaining > 4000 && remaining < 600000)
-                        || !session.lookedAt || Date.now() - session.lookedAt >= 12000;
+                        || session.cleanEdge > 0 || session.cleanSeq !== undefined
+                        || !session.lookedAt || Date.now() - session.lookedAt >= (urgent ? 4000 : 12000);
                 })
-                    .sort((a, b) => ((b[1].cleanEdge > 0 || b[1].cleanSeq !== undefined) - (a[1].cleanEdge > 0 || a[1].cleanSeq !== undefined)) || (a[1].lookedAt - b[1].lookedAt)).slice(0, scan ? Math.min(scan.checksLeft, 3) : 4);
+                    .sort((a, b) => ((b[1].cleanEdge > 0 || b[1].cleanSeq !== undefined) - (a[1].cleanEdge > 0 || a[1].cleanSeq !== undefined)) || (a[1].lookedAt - b[1].lookedAt)).slice(0, scan ? Math.min(scan.checksLeft, urgent ? 4 : 2) : 4);
                 if (scan) {
-                    scan.checkingAt = Date.now() + 1500;
+                    scan.checkingAt = Date.now() + (urgent ? (heldRecheck.sessions.size > 4 ? 950 : 1650) : 3900);
                     scan.checksLeft -= heldCandidates.length;
                 }
                 const heldLooks = await Promise.all(heldCandidates.map(async (entry) => {
