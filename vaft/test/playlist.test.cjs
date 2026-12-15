@@ -2,38 +2,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const vm = require('node:vm');
 const { read, extractFunction } = require('../../tests/extract');
-const url = 'https://local.invalid/main.m3u8';
-const master = type => '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=4000000,RESOLUTION=1920x1080,FRAME-RATE=60,CODECS="avc1.42c02a"\nhttps://local.invalid/' + type + '.m3u8\n';
-function media(type, seq = 120, ad = false) {
-    return '#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:' + seq + '\n'
-        + (ad ? '#EXT-X-DATERANGE:ID="stitched-ad-1",CLASS="twitch-stitched-ad",X-TV-TWITCH-AD-ROLL-TYPE="MIDROLL"\n' : '')
-        + [0,1,2].map(n => '#EXTINF:2,' + (ad ? 'ad' : 'live') + '\nhttps://local.invalid/' + type + n + '.ts\n').join('');
-}
-const ad = media('advert', 120, true);
-function worker(file, variants) {
-    const src = read(file);
-    const names = [...src.matchAll(/\$\{(\w+)\.toString\(\)\}/g)].map(m => m[1]);
-    const requests = [], logs = [], messages = [];
-    const scope = vm.createContext({ URL, Response, AbortController, setTimeout, clearTimeout,
-        postMessage: m => messages.push(m), console: { log: m => logs.push(m), warn: m => logs.push(m) } });
-    scope.self = scope;
-    vm.runInContext('const pendingFetchRequests = new Map();\n' +
-        [...new Set(names)].map(n => extractFunction(file,n)).join('\n') +
-        '\ndeclareOptions(self); self.pending = pendingFetchRequests;', scope);
-    scope.PreferLowQualityBackup = false;
-    scope.BackupPlayerTypes = Object.keys(variants);
-    const si = scope.createStreamInfo('fixture',master('main'),'?lab=1');
-    si.Urls[url] = { Resolution: '1920x1080', Codecs: 'avc1.42c02a', FrameRate: 60 };
-    scope.StreamInfosByUrl[url] = si;
-    for (const type of scope.BackupPlayerTypes) if (variants[type] !== null) si.BackupEncodingsM3U8Cache[type] = master(type);
-    const poll = (text = ad) => scope.processM3U8(url,text,async (href,options) => {
-        const type = new URL(href).pathname.slice(1,-5);
-        requests.push(type);
-        const answer = variants[type];
-        return typeof answer === 'function' ? answer(options) : new Response(answer);
-    });
-    return { scope, si, requests, messages, logs, poll };
-}
+const { worker, media, master, ad, url } = require('./worker-fixture.cjs');
 for (const file of ['vaft/vaft.user.js','vaft/vaft-ublock-origin.js']) {
     for (const seq of [2, 300]) test(file + ' skips sequence ' + seq + ' before committing', async () => {
         const w = worker(file,{site:media('bad',seq),embed:media('clean')});
@@ -133,6 +102,126 @@ for (const file of ['vaft/vaft.user.js','vaft/vaft-ublock-origin.js']) {
         assert.deepEqual(run(31,32),[20,false]);
         assert.deepEqual(run(19,32,false),[20,true]);
     });
+    test(file + ' repeated 503s have a finite budget and never trigger mid-break reloads', async () => {
+        const w = worker(file,{site:null,embed:null});
+        let now=1800000000000, tokens=0, masters=0, variants=0;
+        w.scope.Date=class extends Date { static now(){return now;} };
+        w.scope.getAccessToken=async (_,type) => {
+            tokens++;
+            return Response.json({data:{streamPlaybackAccessToken:{signature:'fixture',value:type}}});
+        };
+        const down=async href=>{
+            if(href.includes('/channel/hls/')){
+                masters++;
+                return new Response(master('offline'));
+            }
+            variants++;
+            return new Response('',{status:503});
+        };
+        for(let i=0;i<60;i++){
+            now+=1000;
+            await w.scope.processM3U8(url,media('advert',120+i,true),down);
+            assert.ok(w.scope.AdSegmentCache.has('https://local.invalid/advert0.ts'));
+        }
+        assert.deepEqual([tokens,masters,variants],[4,4,4]);
+        assert.equal(w.si.ActiveBackupPlayerType,null);
+        assert.equal(w.messages.filter(m=>m.key==='ReloadPlayer').length,0);
+        assert.equal(w.messages.at(-1).waitingForLive,true);
+        for(let i=0;i<3;i++)assert.equal(await w.poll(media('back',182+i)),media('back',182+i));
+        assert.equal(w.si.BackupScan,null);
+        assert.equal(w.si.IsShowingAd,false);
+        assert.equal(w.messages.filter(m=>m.key==='ReloadPlayer').length,1);
+        await w.scope.processM3U8(url,ad,down);
+        assert.equal(tokens,6);
+    });
+    test(file + ' ad-only sessions stop probing and never replay old live segments',async()=>{
+        const w=worker(file,{site:ad,embed:ad});
+        let now=1800000000000;
+        w.scope.Date=class extends Date { static now(){return now;} };
+        await w.poll(media('previous'));
+        for(let i=0;i<90;i++){
+            const result=await w.poll(ad);
+            assert.doesNotMatch(result,/previous0\.ts/);
+            assert.ok(w.scope.AdSegmentCache.has('https://local.invalid/advert0.ts'));
+            now+=2000;
+        }
+        assert.equal(w.si.BackupScan.checksLeft,0);
+        assert.equal(w.si.ActiveBackupPlayerType,null);
+        assert.equal(w.requests.length,26);
+        assert.equal(w.messages.some(m=>m.key==='FetchRequest'||m.key==='ReloadPlayer'),false);
+    });
+    test(file + ' a held feed must advance twice and match the live clock',async()=>{
+        let seq=120, now=1800000000000, clean=false;
+        const w=worker(file,{site:()=>new Response(clean?media('found',seq):ad)});
+        w.scope.Date=class extends Date { static now(){return now;} };
+        await w.poll();
+        clean=true;
+        now+=2100;
+        assert.doesNotMatch(await w.poll(),/found0\.ts/);
+        now+=2100;
+        assert.doesNotMatch(await w.poll(),/found0\.ts/);
+        seq++;
+        now+=2100;
+        assert.equal(await w.poll(media('advert',seq,true)),media('found',seq));
+        assert.equal(w.si.BackupScan.waiting,false);
+        assert.equal(w.si.ActiveBackupPlayerType,'site');
+    });
+    test(file + ' skip an empty playlist, ENDLIST and a markerless ad tail',async()=>{
+        for(const invalid of ['#EXTM3U\n', media('done')+'#EXT-X-ENDLIST\n',media('ad').replaceAll(',live',',Amazon|fixture')]){
+            const w=worker(file,{site:invalid,embed:media('live')});
+            assert.equal(await w.poll(),media('live'));
+            assert.deepEqual(w.requests,['site','embed']);
+        }
+    });
+    test(file + ' identical simultaneous polls share work, later requests still run',async()=>{
+        const w=worker(file,{site:media('live')});
+        const replies=await Promise.all([w.poll(),w.poll(),w.poll()]);
+        assert.deepEqual(replies,[media('live'),media('live'),media('live')]);
+        assert.deepEqual(w.requests,['site']);
+        await w.poll();
+        assert.equal(w.si.PendingMediaPolls.size,0);
+        assert.deepEqual(w.requests,['site','site']);
+    });
+    test(file + ' a slow backup cannot overwrite a newer clean response',async()=>{
+        let resolveVariant;
+        const w=worker(file,{site:()=>new Promise(resolve=>{resolveVariant=resolve;})});
+        const older=w.poll();
+        const current=media('native',128);
+        assert.equal(await w.poll(current),current);
+        resolveVariant(new Response(media('stale')));
+        assert.equal(await older,current);
+        assert.equal(w.si.ActiveBackupPlayerType,null);
+        assert.equal(w.si.PendingMediaPolls.size,0);
+        assert.equal(w.messages.some(m=>m.key==='ReloadPlayer'),false);
+    });
+    test(file + ' a changed rendition must not receive the previous rendition body',async()=>{
+        const w=worker(file,{site:media('live')});
+        const next=url+'?rendition=2';
+        w.scope.StreamInfosByUrl[next]=w.si;
+        w.si.Urls[next]=w.si.Urls[url];
+        const first=w.poll();
+        const other=await w.scope.processM3U8(next,media('second',121),async()=>{throw Error('unexpected network');});
+        assert.equal(other,media('second',121));
+        assert.equal(await first,media('live'));
+    });
+    test(file + ' a long declared ad preserves rechecks for later in the break',async()=>{
+        let now=1800000000000;
+        const w=worker(file,{site:ad});
+        w.scope.Date=class extends Date {static now(){return now;}};
+        const dated=ad.replace('#EXTM3U\n','#EXTM3U\n#EXT-X-PROGRAM-DATE-TIME:2026-01-01T00:00:00.000Z\n');
+        await w.poll(dated);
+        const info=w.si.HeldSessionRecheck.sessions.get('site');
+        info.adEnd=w.scope.getPlaylistEdgeMs(dated)+60000;
+        now+=2100;
+        await w.poll(dated);
+        const calls=w.requests.length;
+        now+=2100;
+        await w.poll(dated);
+        assert.equal(w.requests.length,calls);
+        now+=12000;
+        await w.poll(dated);
+        assert.equal(w.requests.length,calls+1);
+    });
 }
 function hungBody({signal}) {
     return { status:200, text:() => new Promise((resolve,reject) => {
@@ -143,7 +232,7 @@ test('uBO resource and userscript contain matching worker functions', () => {
     const ubo = 'vaft/vaft-ublock-origin.js';
     assert.match(read(ubo), /^twitch-videoad\.js text\/javascript\n/);
     assert.doesNotMatch(read(ubo), /\n[ \t]*\n/);
-    for (const name of ['processM3U8','gqlRequest','getAccessToken','handleWorkerFetchRequest']) {
+    for (const name of ['processM3U8','processMediaPoll','gqlRequest','getAccessToken','handleWorkerFetchRequest']) {
         const code = file => extractFunction(file,name).split('\n').filter(l => l.trim() && !l.trim().startsWith('//')).join('\n');
         assert.equal(code(ubo),code('vaft/vaft.user.js'));
     }

@@ -16,7 +16,7 @@ const qualities = new Map([
 const output = resolve(process.env.VAFT_LAB_OUTPUT || join(tmpdir(), 'vaft-playback-lab'));
 const requested = (process.env.VAFT_LAB_QUALITIES || '360,1080').split(',').map(Number);
 const enabled = new Set((process.env.VAFT_LAB_ENGINES || 'chromium,firefox,webkit').split(','));
-const modes = new Set((process.env.VAFT_LAB_MODES || 'matching,limited,steady').split(','));
+const modes = new Set((process.env.VAFT_LAB_MODES || 'matching,limited,steady,allads,unavailable').split(','));
 const ffmpeg = process.env.VAFT_LAB_FFMPEG || 'ffmpeg';
 const sources = ['vaft-ublock-origin.js', 'vaft.user.js'];
 const origin = 'https://www.twitch.tv';
@@ -122,14 +122,16 @@ async function runCase(browser, engine, file, height, mode) {
         page.on('console', message => {
             if (/^(\[AD DEBUG\]|\[VAFT\]|Finished blocking ads|Blocking (midroll )?ads|Keeping original playback during|Reloading Twitch player)/.test(message.text())) messages.push(message.text());
         });
-        if (engine === 'chromium' && mode === 'limited') {
+        if (engine !== 'firefox' && engine !== 'webkit' && mode === 'limited') {
             const session = await context.newCDPSession(page);
             await session.send('Emulation.setCPUThrottlingRate', { rate: 4 });
         }
         const current = qualities.get(height);
         const backupHeight = mode === 'limited' ? 360 : height;
         const reserve = qualities.get(backupHeight);
-        const advert = mediaPlaylist(height, [3, 4, 5], true, 'ad');
+        const waiting = mode === 'allads' || mode === 'unavailable';
+        const advert = mediaPlaylist(height, [3, 4, 5], true, 'ad').replaceAll('/lab/video/', '/lab/advert/');
+        let backupRequests = 0, pageRequests = 0, adRequests = 0;
         const available = mediaPlaylist(backupHeight, [3, 4, 5]);
         const liveSlots = Array.from({ length: duration - 5 }, (_, i) => i + 5);
         const live = mediaPlaylist(height, liveSlots);
@@ -141,8 +143,20 @@ async function runCase(browser, engine, file, height, mode) {
             if (url === masterUrl) return route.fulfill({ body: masterPlaylist(nativeUrl, current) });
             if (url === nativeUrl) {
                 const poll = nativePoll++;
-                if (poll === 0) return route.fulfill({ body: advert });
+                if (poll < (waiting ? 7 : 1)) return route.fulfill({ body: advert });
                 return route.fulfill({ body: live });
+            }
+            if (url.includes('/lab/advert/')) {
+                adRequests++;
+                return route.abort();
+            }
+            if (url.startsWith('https://gql.twitch.tv/')) {
+                pageRequests++;
+                return route.fulfill({ status: 403, body: '' });
+            }
+            if (url === blockedUrl || url === backupUrl) {
+                backupRequests++;
+                if (waiting) return route.fulfill(mode === 'allads' ? { body: advert } : { status: 503, body: '' });
             }
             if (url === blockedUrl) {
                 if (mode === 'steady') return route.fulfill({ body: available });
@@ -182,23 +196,42 @@ async function runCase(browser, engine, file, height, mode) {
         const enteredAt = performance.now();
         const selected = await ask({ url: nativeUrl });
         const selectionMs = Math.round(performance.now() - enteredAt);
-        assert.equal(selected, available);
-        const entry = await bounded(page.evaluate(text => window.playbackLab.enter(text), selected), 'ad entry playback');
+        let entry;
+        if (waiting) {
+            assert.match(selected, /\/lab\/advert\//);
+            for (let i=1; i<7; i++) {
+                await delay(400);
+                const poll = await ask({ url: nativeUrl });
+                assert.match(poll, /\/lab\/advert\//);
+                const header = await bounded(page.evaluate(async url => {
+                    const bytes = await window.askVaft({url, binary: true});
+                    return String.fromCharCode(...new Uint8Array(bytes, 4, 4));
+                }, origin + '/lab/advert/' + height + '/3.m4s'), 'filtered media');
+                assert.equal(header, 'ftyp');
+            }
+            assert.equal(adRequests, 0);
+            assert.ok(backupRequests <= 4 && pageRequests <= 2);
+            assert.equal((await page.evaluate(() => window.playbackLab.position())).reloads, 0);
+            entry = { blocked: true };
+        } else {
+            assert.equal(selected, available);
+            entry = await bounded(page.evaluate(text => window.playbackLab.enter(text), selected), 'ad entry playback');
+        }
         const start = await page.evaluate(({ videoBase, codec, liveSlots, mode }) => window.playbackLab.beforeEnd(videoBase, codec, liveSlots, mode),
             { videoBase, codec, liveSlots, mode });
         for (let poll = 0; poll < 3; poll++) assert.equal(await ask({ url: nativeUrl }), live);
         await delay(100);
         const playback = await bounded(page.evaluate(mode => window.playbackLab.finish(mode), mode), 'post-ad playback');
         const firstFrameMs = playback.firstLiveFrameAt === null ? null : Math.round(playback.firstLiveFrameAt - start);
-        const verdict = { engine, file, height, mode, backupHeight, selectionMs, entry, firstFrameMs, ...playback, logs: messages };
+        const verdict = { engine, file, height, mode, backupHeight, selectionMs, backupRequests, pageRequests, adRequests, entry, firstFrameMs, ...playback, logs: messages };
         const coversPlayback = ([start, end]) => start <= playback.start && end >= playback.end;
         const shownFrames = Math.max(playback.frames, playback.decodedFrames - playback.droppedFrames);
         const continuous = playback.advancedSeconds >= playback.watchMs / 1000 - 0.45 && shownFrames >= 60 &&
             playback.waits === 0 && playback.stalls === 0 && playback.frameRepeats === 0 &&
             playback.audio.some(coversPlayback) && playback.video.some(coversPlayback);
-        const expected = mode === 'steady' || messages.some(m => m.includes(
+        const expected = waiting ? messages.some(m=>m.includes('Search suspended')) : mode === 'steady' || messages.some(m => m.includes(
             mode === 'matching' ? 'Backup sequence mismatch' : 'timed out'));
-        const passed = expected && selectionMs < 2000 && entry.height === backupHeight &&
+        const passed = expected && selectionMs < 2000 && (waiting || entry.height === backupHeight) &&
             playback.reloads === 1 && firstFrameMs !== null && firstFrameMs >= 0 && firstFrameMs < 3000 &&
             playback.height === height && playback.advancedSeconds <= playback.watchMs / 1000 + 0.9 && continuous;
         log({ ...verdict, status: passed ? 'passed' : 'failed' });
@@ -212,12 +245,13 @@ async function runCase(browser, engine, file, height, mode) {
 }
 
 async function runEngine(name, engine, settings) {
+    if (name === 'opera' && !settings.executablePath) throw new Error('Set VAFT_LAB_OPERA');
     const browser = await engine.launch({ headless: true, ...settings });
     try {
         for (const file of sources) {
             for (const height of requested) await runCase(browser, name, file, height, 'matching');
             if (requested.includes(360)) {
-                await runCase(browser, name, file, 360, 'steady');
+                for (const mode of ['steady', 'allads', 'unavailable']) await runCase(browser, name, file, 360, mode);
             }
             if (requested.includes(360) && requested.includes(1080)) await runCase(browser, name, file, 1080, 'limited');
         }
@@ -245,6 +279,8 @@ async function main() {
     }
     const engines = [
         ['chromium', chromium, { executablePath: process.env.VAFT_LAB_EDGE, chromiumSandbox: true }],
+        ['chrome', chromium, { executablePath: chromium.executablePath(), chromiumSandbox: true }],
+        ['opera', chromium, { executablePath: process.env.VAFT_LAB_OPERA, chromiumSandbox: true }],
         ['firefox', firefox, {}],
         ['webkit', webkit, {}]
     ];
