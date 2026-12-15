@@ -83,12 +83,21 @@ These links are pinned to [68.5.136.1](https://github.com/FkManu/TwitchAdSolutio
 - **uBlock Origin** — Replace the VAFT URL in `userResourcesLocation` with the [pinned resource URL](https://raw.githubusercontent.com/FkManu/TwitchAdSolutions/f4c648e4a88cf94fc132bbebe422b807accf9985/vaft/vaft-ublock-origin.js). Apply changes, then disable and re-enable the extension.
 - **Tampermonkey** — Disable the current script, install the [pinned userscript](https://raw.githubusercontent.com/FkManu/TwitchAdSolutions/f4c648e4a88cf94fc132bbebe422b807accf9985/vaft/vaft.user.js) and enable it.
 
-Reload Twitch after switching. The [older 37.0.1 release](https://github.com/FkManu/TwitchAdSolutions/releases/tag/v37.0.1) is also available.
+Reload Twitch after switching.
 
 </details>
 
 ## Credits and history
 
-This fork builds on [pixeltris/TwitchAdSolutions](https://github.com/pixeltris/TwitchAdSolutions) and [ryanbr’s VAFT 68.5.136](https://github.com/ryanbr/TwitchAdSolutions/commit/0fbb1a9593b662f32078b5178fc21b171a4ab974). Thanks to the TwitchAdSolutions contributors. Only `vaft` is maintained.
+<a name="go-back-to-3701"></a>
+
+**Why did the version jump from 37 to 68?** We switched to a newer VAFT codebase. The first three numbers identify the upstream version we started from. The last number tracks our revisions to that base.
+
+| Upstream VAFT | Releases in this fork |
+| --- | --- |
+| [pixeltris · 37.0.0](https://github.com/pixeltris/TwitchAdSolutions) | [37.0.1 · legacy](https://github.com/FkManu/TwitchAdSolutions/releases/tag/v37.0.1) |
+| [ryanbr · 68.5.136](https://github.com/ryanbr/TwitchAdSolutions/commit/0fbb1a9593b662f32078b5178fc21b171a4ab974) | [68.5.136.1](https://github.com/FkManu/TwitchAdSolutions/releases/tag/v68.5.136.1) → [68.5.136.2](https://github.com/FkManu/TwitchAdSolutions/releases/tag/v68.5.136.2) |
+
+Thanks to pixeltris, ryanbr and the TwitchAdSolutions contributors. Only `vaft` is maintained here.
 
 [Technical notes and test results (Italian)](vaft/PROVA-68.5.136.2.md) · [MIT license](LICENSE)
