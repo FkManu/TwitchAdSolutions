@@ -3,6 +3,29 @@ const assert = require('node:assert/strict');
 const vm = require('node:vm');
 const { read, extractFunction } = require('../../tests/extract');
 const { worker, media, master, ad, url } = require('./worker-fixture.cjs');
+const { checkBuild, checkUpgrade } = require('./release-version.cjs');
+
+test('the public userscript keeps its identity and update channel across releases', () => {
+    const user = read('vaft/vaft.user.js');
+    const ubo = read('vaft/vaft-ublock-origin.js');
+    const current = checkBuild(user, ubo);
+    for (const key of ['name', 'namespace', 'updateURL', 'downloadURL']) {
+        assert.throws(() => checkBuild(user.replace('@' + key + ' ', '@' + key + ' changed '), ubo));
+    }
+    assert.throws(() => checkBuild(user, ubo.replace('[FkManu ' + current + ']', '[FkManu 0.0.0]')));
+});
+
+test('independent versions increase numerically from the last four-part release', () => {
+    checkUpgrade('68.5.136.2', '69.0.0');
+    checkUpgrade('69.0.9', '69.0.10');
+    checkUpgrade('69.0.10', '69.1.0');
+    checkUpgrade('69.1.0', '70.0.0');
+    for (const next of ['1.0.0', '68.5.136.3', '69.0.0-beta', '069.0.0', '69.0.1']) {
+        assert.throws(() => checkUpgrade('68.5.136.2', next));
+    }
+    assert.throws(() => checkUpgrade('69.0.10', '69.0.9'));
+    assert.throws(() => checkUpgrade('69.0.10', '69.0.10'));
+});
 for (const file of ['vaft/vaft.user.js','vaft/vaft-ublock-origin.js']) {
     for (const seq of [2, 300]) test(file + ' skips sequence ' + seq + ' before committing', async () => {
         const w = worker(file,{site:media('bad',seq),embed:media('clean')});

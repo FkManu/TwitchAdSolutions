@@ -11,6 +11,8 @@ async function compare(engineName,engine,exe) {
  await page.route('**/*',r=>r.abort());
  for(const dir of [process.argv[2]+'/','vaft/']) for (const file of ['vaft.user.js','vaft-ublock-origin.js']){
  const path=dir+file;
+ const build=read(path).match(/\[FkManu ([\d.]+)\]/)?.[1];
+ if (!build) throw Error('Missing VAFT version in '+path);
  const names=[...new Set([...read(path).matchAll(/\$\{(\w+)\.toString\(\)\}/g)].map(m=>m[1]))];
  const code=names.map(n=>extractFunction(path,n)).join('\n')+'\n'+media.toString()+'\nconst master='+master.toString()+';\nconst url='+JSON.stringify(url)+';\n';
  for (const mode of ['dead','allads','reject']){
@@ -48,7 +50,7 @@ async function compare(engineName,engine,exe) {
     w.onerror=e=>reject(Error(e.message));
     setTimeout(()=>reject(Error('timeout')),10000)
  }),code+'\n('+fixture.toString()+')('+JSON.stringify(mode)+');');
- rows.push({engineName,file,build:dir==='vaft/'?'68.5.136.2':'68.5.136.1',mode,...result});
+ rows.push({engineName,file,build,mode,...result});
  }
  }
  }finally{await b.close()}

@@ -91,12 +91,14 @@ Reload Twitch after switching.
 
 <a name="go-back-to-3701"></a>
 
-**Why did the version jump from 37 to 68?** We switched to a newer VAFT codebase. The first three numbers identify the upstream version we started from. The last number tracks our revisions to that base.
+**Why did the version jump from 37 to 68?** We switched to a newer VAFT codebase. Our four-part versions used the upstream number followed by our revision.
 
 | Upstream VAFT | Releases in this fork |
 | --- | --- |
 | [pixeltris · 37.0.0](https://github.com/pixeltris/TwitchAdSolutions) | [37.0.1 · legacy](https://github.com/FkManu/TwitchAdSolutions/releases/tag/v37.0.1) |
 | [ryanbr · 68.5.136](https://github.com/ryanbr/TwitchAdSolutions/commit/0fbb1a9593b662f32078b5178fc21b171a4ab974) | [68.5.136.1](https://github.com/FkManu/TwitchAdSolutions/releases/tag/v68.5.136.1) → [68.5.136.2](https://github.com/FkManu/TwitchAdSolutions/releases/tag/v68.5.136.2) |
+
+Starting with **69.0.0**, this fork will use its own `major.minor.patch` version. Keep your existing `main` links. Upstream changes will be credited in the release notes.
 
 Thanks to pixeltris, ryanbr and the TwitchAdSolutions contributors. Only `vaft` is maintained here.
 

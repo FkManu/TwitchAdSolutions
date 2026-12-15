@@ -1,6 +1,23 @@
-# VAFT 68.5.136.2
+# Manutenzione di VAFT
 
-[Installazione, aggiornamenti, diagnostica e test della versione attuale](PROVA-68.5.136.2.md). Prima di ogni pubblicazione su main verifica entrambi i formati e incrementa la versione dello userscript. Le URL di aggiornamento restano invariate.
+[Installazione, diagnostica e test della 68.5.136.2](PROVA-68.5.136.2.md)
+
+## Numerazione indipendente
+
+La prima release dopo `68.5.136.2` sarà `69.0.0`. La prima cifra resta superiore a 68 per consentire a Tampermonkey di riconoscere l’aggiornamento. Da qui in avanti la versione segue le modifiche di questo fork. Cita la base originale e gli eventuali aggiornamenti di ryanbr nelle note di rilascio.
+
+| Modifica | Esempio |
+| --- | --- |
+| Correzione compatibile | `69.0.0` → `69.0.1` |
+| Nuova funzione compatibile | `69.0.1` → `69.1.0` |
+| Modifica incompatibile | `69.1.0` → `70.0.0` |
+
+### Prima di pubblicare una release
+
+1. Prepara la modifica su un ramo di lavoro. Conserva `@name`, `@namespace`, `@updateURL` e `@downloadURL`. Mantieni entrambi i percorsi Raw su `main`. Chi usa ancora un URL con hash deve passare una volta al link indicato nel README.
+2. Aggiorna [`@version`](https://www.tampermonkey.net/documentation.php?locale=en&q=version) e il messaggio `[FkManu X.Y.Z]` in entrambi i formati. Allinea README, nome dello ZIP e release. Usa il prefisso `v` solo per il tag Git. Il contatore interno `ourTwitchAdSolutionsVersion` gestisce i conflitti tra script e rimane separato.
+3. Esegui `node --test vaft/test/playlist.test.cjs`. Prima del nuovo tag esegui anche `node vaft/test/release-version.cjs` dalla radice con i tag aggiornati. Per indicare direttamente l’ultima release pubblicata usa ad esempio `node vaft/test/release-version.cjs v68.5.136.2`. Il controllo rifiuta una versione uguale alla precedente, quindi si usa solo quando si prepara un aggiornamento degli script.
+4. Verifica entrambi i formati e pubblica su `main` soltanto quando il codice è pronto. Tampermonkey legge il file sul ramo anche prima della creazione della release GitHub. Le sole modifiche documentali non richiedono un incremento. Per distribuire una correzione che ripristina codice precedente, usa una nuova versione superiore.
 
 ## Archivio della versione stabile 68.5.136.1
 
